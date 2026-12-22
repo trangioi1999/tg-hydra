@@ -64,7 +64,7 @@ enum Cmd {
         /// Tên proxy hoặc gateway đã lưu ("system" là proxy của hệ điều hành)
         name: Option<String>,
     },
-    /// Mở giao diện trong trình duyệt
+    /// Mở app desktop
     Open,
     #[command(hide = true)]
     Serve,
@@ -98,6 +98,13 @@ enum Mode {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    // `tg-hydra logs | head` ends quietly, like other commands. The server keeps Rust's
+    // way: a client that leaves is an error to handle, not the end of the process.
+    #[cfg(unix)]
+    if !matches!(cli.command, Cmd::Serve) {
+        // SAFETY: restores the default signal action before any thread exists.
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    }
     match run(cli.command) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -181,7 +188,7 @@ fn run(command: Cmd) -> Outcome {
         Cmd::Logs(args) => logs::show(&Client::new(&dir)?.0, &args)?,
         Cmd::Key { command } => key(&dir, command)?,
         Cmd::Mode { mode, name } => set_mode(&dir, mode, name)?,
-        Cmd::Open => open(&Client::new(&dir)?.0.base_url())?,
+        Cmd::Open => open_app()?,
     }
     Ok(())
 }
@@ -361,17 +368,21 @@ fn key(dir: &Path, command: Key) -> Outcome {
     Ok(())
 }
 
-fn open(url: &str) -> Outcome {
-    let (program, args): (&str, &[&str]) = if cfg!(target_os = "macos") {
-        ("open", &[])
-    } else if cfg!(windows) {
-        ("explorer", &[])
+/// The desktop app, found next to this program or where its installer puts it.
+fn open_app() -> Outcome {
+    let name = format!("tg-hydra-app{}", std::env::consts::EXE_SUFFIX);
+    let beside = std::env::current_exe()?.with_file_name(name);
+    let mut command = if beside.is_file() {
+        std::process::Command::new(beside)
+    } else if cfg!(target_os = "macos") {
+        let mut c = std::process::Command::new("open");
+        c.args(["-a", "TG Hydra"]);
+        c
     } else {
-        ("xdg-open", &[])
+        std::process::Command::new("tg-hydra-app")
     };
-    println!("{url}");
-    let started = std::process::Command::new(program).args(args).arg(url).spawn();
-    started.map_err(|e| format!("Không mở được trình duyệt ({e}). Tự mở địa chỉ trên."))?;
+    let started = command.stdin(std::process::Stdio::null()).spawn();
+    started.map_err(|e| format!("Không mở được app TG Hydra: {e}"))?;
     Ok(())
 }
 

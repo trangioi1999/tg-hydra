@@ -3,7 +3,7 @@
 use crate::config::{Config, private_dir};
 use crate::server::{SERVICE, VERSION};
 use serde_json::Value;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -40,7 +40,7 @@ pub fn call(port: u16, method: &str, path: &str, key: &str, body: &str, wait: Du
     );
     s.write_all(request.as_bytes())?;
     let mut answer = Vec::new();
-    s.take(1024 * 1024).read_to_end(&mut answer)?;
+    s.take(64 * 1024 * 1024).read_to_end(&mut answer)?;
     let answer = String::from_utf8_lossy(&answer);
     let status = answer.split(' ').nth(1).and_then(|c| c.parse().ok());
     let body = answer
@@ -48,6 +48,28 @@ pub fn call(port: u16, method: &str, path: &str, key: &str, body: &str, wait: Du
         .map(|(_, b)| b.to_owned())
         .unwrap_or_default();
     Ok((status.ok_or_else(|| io::Error::other("not HTTP"))?, body))
+}
+
+/// Follows `/api/logs`: the last `tail` rows, a `ready` mark, then every change. Ends when
+/// `each` returns false or the server goes away.
+pub fn follow(config: &Config, tail: u16, mut each: impl FnMut(Value) -> bool) -> io::Result<()> {
+    let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, config.port))?;
+    // HTTP/1.0: the answer is plain lines until the connection closes.
+    write!(
+        s,
+        "GET /api/logs?tail={tail} HTTP/1.0\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\n\r\n",
+        config.port, config.key
+    )?;
+    for line in io::BufReader::new(s).lines() {
+        let line = line?;
+        let row = line
+            .strip_prefix("data:")
+            .and_then(|d| serde_json::from_str(d.trim()).ok());
+        if row.is_some_and(|v| !each(v)) {
+            break;
+        }
+    }
+    Ok(())
 }
 
 pub fn find(config: &Config) -> Found {

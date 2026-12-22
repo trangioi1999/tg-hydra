@@ -1,0 +1,77 @@
+name: ci
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, label: linux-x64 }
+          - { os: windows-latest, label: windows-x64 }
+          - { os: macos-latest, label: macos-arm64 }
+          - { os: macos-15-intel, label: macos-x64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      # The .exe then runs without the Visual C++ redistributable.
+      RUSTFLAGS: ${{ startsWith(matrix.os, 'windows') && '-C target-feature=+crt-static' || '' }}
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --release --all-targets --locked -- -D warnings
+      - name: Tests
+        run: cargo test --release --locked
+      - name: Build
+        run: cargo build --release --locked
+      - name: Package
+        run: |
+          mkdir -p dist
+          name=tg-hydra-${{ matrix.label }}
+          case "$RUNNER_OS" in
+            Windows)
+              mkdir "$name" && cp target/release/tg-hydra.exe target/release/tg-hydra-app.exe LICENSE NOTICE "$name/"
+              7z a "dist/$name.zip" "$name" > /dev/null ;;
+            macOS)
+              packaging/macos/bundle.sh target/release "$name-app"
+              cp LICENSE NOTICE "$name-app/"
+              ditto -c -k "$name-app" "dist/$name.zip" ;;
+            Linux)
+              mkdir "$name" && cp target/release/tg-hydra target/release/tg-hydra-app LICENSE NOTICE packaging/tg-hydra.desktop "$name/"
+              cp crates/tg-hydra-app/assets/icon.png "$name/tg-hydra.png"
+              tar czf "dist/$name.tar.gz" "$name" ;;
+          esac
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tg-hydra-${{ matrix.label }}
+          path: dist/*
+          if-no-files-found: error
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: dist, merge-multiple: true }
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "TG Hydra $GITHUB_REF_NAME" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

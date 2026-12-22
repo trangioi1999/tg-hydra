@@ -2,9 +2,9 @@
 use crate::Outcome;
 use chrono::{Local, TimeZone};
 use hydra_core::config::Config;
+use hydra_core::lifecycle;
 use serde_json::Value;
-use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
+use std::io::Write;
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -23,40 +23,22 @@ pub struct Args {
 }
 
 pub fn show(config: &Config, args: &Args) -> Outcome {
-    let mut s = TcpStream::connect(("127.0.0.1", config.port))?;
-    // HTTP/1.0: the answer is plain lines until the connection closes.
-    write!(
-        s,
-        "GET /api/logs?tail={} HTTP/1.0\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\n\r\n",
-        args.lines, config.port, config.key
-    )?;
     let mut out = std::io::stdout();
-    for line in BufReader::new(s).lines() {
-        let line = line?;
-        let Some(data) = line.strip_prefix("data:") else {
-            continue;
-        };
-        let v: Value = serde_json::from_str(data.trim())?;
+    let mut done = false;
+    lifecycle::follow(config, args.lines, |v| {
         if v["type"] == "ready" {
-            if args.follow {
-                continue;
-            }
-            return Ok(());
+            done = !args.follow;
+            return args.follow;
         }
         let r = &v["request"];
-        let status = r["status"].as_i64().unwrap_or(0);
-        if args.mode.as_deref().is_some_and(|m| r["mode"] != m) || (args.errors && status < 400) {
-            continue;
-        }
-        // A closed pipe (`| head`) ends the command quietly.
-        if writeln!(out, "{}", format_row(r)).is_err() {
-            return Ok(());
-        }
-    }
-    if args.follow {
-        Err("Server đã dừng.".into())
-    } else {
+        let hidden = args.mode.as_deref().is_some_and(|m| r["mode"] != m)
+            || (args.errors && r["status"].as_i64().unwrap_or(0) < 400);
+        hidden || writeln!(out, "{}", format_row(r)).is_ok()
+    })?;
+    if done {
         Ok(())
+    } else {
+        Err("Server đã dừng.".into())
     }
 }
 

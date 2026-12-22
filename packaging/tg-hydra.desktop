@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=TG Hydra
+Comment=Dùng Claude Code với Kiro qua server trên máy
+Exec=tg-hydra-app
+Icon=tg-hydra
+Terminal=false
+Categories=Development;
+StartupWMClass=tg-hydra
