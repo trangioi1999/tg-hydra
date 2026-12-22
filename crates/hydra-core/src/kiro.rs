@@ -402,6 +402,10 @@ impl Kiro {
             (None, _) => format!("q.{}.amazonaws.com", s.api_region),
         }
     }
+    /// An address on Kiro's host, to see whether it can be reached.
+    pub fn probe_url(&self, s: &Settings) -> String {
+        self.url(&self.host(s), "/")
+    }
     fn authorized(&self, request: RequestBuilder, token: &Token, s: &Settings) -> RequestBuilder {
         let ide = format!("KiroIDE-{}-{}", s.kiro_version, self.instance);
         let request = request

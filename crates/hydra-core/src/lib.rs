@@ -1,3 +1,7 @@
+pub mod app;
+pub mod cache;
+pub mod chat;
+pub mod claude;
 pub mod clients;
 pub mod config;
 pub mod context;
@@ -5,10 +9,13 @@ pub mod db;
 pub mod error;
 pub mod format;
 pub mod kiro;
+pub mod lifecycle;
 pub mod live;
+pub mod period;
 pub mod protocol;
 pub mod routes;
 pub mod secrets;
+pub mod server;
 pub mod settings;
 pub mod upstream_stream;
 

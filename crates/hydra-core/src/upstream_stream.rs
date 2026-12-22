@@ -62,8 +62,7 @@ impl EventDecoder {
             Ok(a)
         };
         let mut headers = HashMap::new();
-        loop {
-            let Ok(size) = take(1) else { break };
+        while let Ok(size) = take(1) {
             let size = size[0] as usize;
             if size == 0 {
                 return Err(bad());

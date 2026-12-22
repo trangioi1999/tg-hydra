@@ -1,0 +1,573 @@
+//! The real program with a fake Kiro, proxy and gateway. Everything it touches is in a
+//! temporary folder: never the real Claude Code settings, Kiro login or keychain.
+use axum::Router;
+use axum::body::{Body, Bytes};
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{any, get, post};
+use hydra_core::config::Config;
+use hydra_core::upstream_stream::encode_frame;
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const KIRO_KEY: &str = "ksk_test_secret_1234";
+const PROXY_PASSWORD: &str = "p@ss:word";
+const GATEWAY_TOKEN: &str = "gw-secret-token";
+
+/// What the fakes saw.
+#[derive(Clone, Default)]
+struct Seen(Arc<Mutex<Vec<String>>>);
+impl Seen {
+    fn add(&self, s: impl Into<String>) {
+        self.0.lock().unwrap().push(s.into());
+    }
+    fn take(&self) -> Vec<String> {
+        std::mem::take(&mut self.0.lock().unwrap())
+    }
+}
+
+async fn listen(ip: &str, app: Router) -> u16 {
+    let l = tokio::net::TcpListener::bind((ip, 0)).await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(l, app).await });
+    port
+}
+
+/// Kiro: streams text, calls the tool "Read" when the last message says so, waits on "slow".
+async fn fake_kiro(State(seen): State<Seen>, h: HeaderMap, body: String) -> Response {
+    let v: Value = serde_json::from_str(&body).unwrap();
+    if h["authorization"] != format!("Bearer {KIRO_KEY}").as_str() || h["tokentype"] != "API_KEY" {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let current = &v["conversationState"]["currentMessage"]["userInputMessage"];
+    let text = current["content"].as_str().unwrap().to_owned();
+    seen.add(format!("kiro {}", text.lines().last().unwrap()));
+    let mut frames = vec![encode_frame("assistantResponseEvent", &json!({ "content": "Xin " }))];
+    frames.push(encode_frame("assistantResponseEvent", &json!({ "content": "chào" })));
+    if text.contains("use a tool") {
+        let call = |more: Value| {
+            let mut v = json!({ "name": "Read", "toolUseId": "t1" });
+            v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            encode_frame("toolUseEvent", &v)
+        };
+        frames.push(call(json!({ "input": "{\"path\":" })));
+        frames.push(call(json!({ "input": "\"a.rs\"}" })));
+        frames.push(call(json!({ "stop": true })));
+    }
+    frames.push(encode_frame("meteringEvent", &json!({ "usage": 0.25 })));
+    let slow = text.contains("slow");
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(1);
+    tokio::spawn(async move {
+        for f in frames {
+            if tx.send(Ok(f.into())).await.is_err() {
+                return;
+            }
+            if slow {
+                tokio::select! { () = tokio::time::sleep(Duration::from_secs(20)) => {}, () = tx.closed() => { seen.add("kiro: hung up"); return } }
+            }
+        }
+    });
+    let stream = futures_util::stream::unfold(rx, |mut rx| async { rx.recv().await.map(|v| (v, rx)) });
+    Body::from_stream(stream).into_response()
+}
+
+/// An HTTP proxy that wants a password.
+async fn fake_proxy(State(seen): State<Seen>, request: Request) -> Response {
+    use hydra_core::context::sha256_hex as hash;
+    let expected = "Basic YW46cEBzczp3b3Jk"; // an:p@ss:word
+    let given = request
+        .headers()
+        .get("proxy-authorization")
+        .map(|v| v.to_str().unwrap().to_owned());
+    if given.map(|g| hash(&g)) != Some(hash(expected)) {
+        seen.add("proxy 407");
+        return StatusCode::PROXY_AUTHENTICATION_REQUIRED.into_response();
+    }
+    seen.add("proxy ok");
+    let (parts, body) = request.into_parts();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let mut headers = parts.headers;
+    headers.remove("proxy-authorization");
+    let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+    let r = client
+        .request(parts.method, parts.uri.to_string())
+        .headers(headers)
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    (r.status(), r.bytes().await.unwrap()).into_response()
+}
+
+/// An Anthropic-compatible gateway.
+async fn fake_gateway(State(seen): State<Seen>, h: HeaderMap, body: String) -> Response {
+    if h["authorization"] != format!("Bearer {GATEWAY_TOKEN}").as_str() {
+        return (
+            StatusCode::UNAUTHORIZED,
+            r#"{"type":"error","error":{"message":"bad token"}}"#,
+        )
+            .into_response();
+    }
+    let v: Value = serde_json::from_str(&body).unwrap();
+    seen.add(format!(
+        "gateway {} beta={}",
+        v["model"].as_str().unwrap(),
+        h["anthropic-beta"].to_str().unwrap()
+    ));
+    let sse = [
+        json!({ "type": "message_start", "message": { "usage": { "input_tokens": 5, "cache_read_input_tokens": 7 } } }),
+        json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "text_delta", "text": "từ gateway" } }),
+        json!({ "type": "message_delta", "delta": { "stop_reason": "end_turn" }, "usage": { "output_tokens": 3 } }),
+        json!({ "type": "message_stop" }),
+    ];
+    let text: String = sse
+        .iter()
+        .map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()))
+        .collect();
+    ([("content-type", "text/event-stream")], text).into_response()
+}
+
+struct Hydra {
+    temp: tempfile::TempDir,
+    config: Config,
+    env: Vec<(&'static str, String)>,
+    http: reqwest::Client,
+    seen: Seen,
+}
+impl Drop for Hydra {
+    fn drop(&mut self) {
+        let _ = self.run(&["stop"]);
+    }
+}
+impl Hydra {
+    async fn new() -> Hydra {
+        let seen = Seen::default();
+        // 127.0.0.2 is this machine too, but not on the list that always skips a proxy.
+        let ip = if cfg!(target_os = "macos") {
+            "127.0.0.1"
+        } else {
+            "127.0.0.2"
+        };
+        let usage = json!({ "subscriptionInfo": { "subscriptionTitle": "KIRO PRO+" }, "usageBreakdownList": [{ "currentUsage": 5, "usageLimit": 2000 }] });
+        let kiro = Router::new()
+            .route("/generateAssistantResponse", post(fake_kiro))
+            .route("/getUsageLimits", get(move || async move { usage.to_string() }))
+            .with_state(seen.clone());
+        let kiro = listen(ip, kiro).await;
+        let temp = tempfile::tempdir().unwrap();
+        let free = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let config = Config {
+            port: free,
+            key: "local-key-0123456789".into(),
+        };
+        config.save(&temp.path().join("hydra")).unwrap();
+        let path = |p: &str| temp.path().join(p).display().to_string();
+        let env = vec![
+            ("HOME", path("home")),
+            ("USERPROFILE", path("home")),
+            ("CLAUDE_CONFIG_DIR", path("claude")),
+            ("TG_HYDRA_HOME", path("hydra")),
+            ("TG_HYDRA_SECRETS", "file".into()),
+            ("TG_HYDRA_TEST_KIRO", format!("http://{ip}:{kiro}")),
+        ];
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        Hydra {
+            temp,
+            config,
+            env,
+            http,
+            seen,
+        }
+    }
+    fn dir(&self, p: &str) -> PathBuf {
+        self.temp.path().join(p)
+    }
+    fn command(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_tg-hydra"));
+        c.args(args).envs(self.env.iter().map(|(k, v)| (*k, v)));
+        for k in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "KIRO_API_KEY",
+        ] {
+            c.env_remove(k);
+        }
+        c
+    }
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
+    }
+    fn ok(&self, args: &[&str]) -> String {
+        let o = self.run(args);
+        assert!(o.status.success(), "{args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8(o.stdout).unwrap()
+    }
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.config.base_url())
+    }
+    async fn api(&self, method: &str, path: &str, body: Option<Value>) -> Value {
+        let mut r = self
+            .http
+            .request(method.parse().unwrap(), self.url(path))
+            .bearer_auth(&self.config.key);
+        if let Some(b) = body {
+            r = r.json(&b);
+        }
+        let r = r.send().await.unwrap();
+        let status = r.status();
+        let v: Value = r.json().await.unwrap();
+        assert!(status.is_success(), "{method} {path}: {v}");
+        v
+    }
+    fn message(&self, text: &str) -> reqwest::RequestBuilder {
+        self.http
+            .post(self.url("/v1/messages?beta=true"))
+            .bearer_auth(&self.config.key)
+            .header("anthropic-beta", "b1")
+            .json(
+                &json!({ "model": "claude-sonnet-4-5", "stream": true, "max_tokens": 100,
+                "tools": [{ "name": "Read", "input_schema": { "type": "object" } }],
+                "messages": [{ "role": "user", "content": text }] }),
+            )
+    }
+    async fn ask(&self, text: &str) -> (u16, String) {
+        let r = self.message(text).send().await.unwrap();
+        (r.status().as_u16(), r.text().await.unwrap())
+    }
+    async fn history(&self) -> Vec<Value> {
+        let v = self.api("GET", "/api/requests?period=day&pageSize=50", None).await;
+        v["items"].as_array().unwrap().clone()
+    }
+    async fn set_key(&self) {
+        self.api("PUT", "/api/kiro", Some(json!({ "apiKey": KIRO_KEY }))).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ensure_starts_one_server_and_a_tool_call_comes_through() {
+    let h = Hydra::new().await;
+    let mut runs: Vec<_> = (0..5)
+        .map(|_| {
+            h.command(&["ensure"])
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for r in runs.drain(..) {
+        let o = r.wait_with_output().unwrap();
+        assert!(o.status.success());
+        assert!(o.stdout.is_empty(), "hook output would go into the conversation");
+    }
+    let pid = |v: Value| v["pid"].as_u64().unwrap();
+    let health = || async {
+        h.http
+            .get(h.url("/health"))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    let first = pid(health().await);
+    let clock = Instant::now();
+    h.ok(&["ensure"]);
+    assert!(clock.elapsed() < Duration::from_millis(500), "{:?}", clock.elapsed());
+    assert_eq!(pid(health().await), first);
+    let log = std::fs::read_to_string(h.dir("hydra/server.log")).unwrap();
+    assert_eq!(log.matches("tg-hydra 0").count(), 1, "one server started: {log}");
+
+    let (status, text) = h.ask("hello").await;
+    assert_eq!((status, text.contains("credentials_missing")), (503, true), "{text}");
+    h.set_key().await;
+    assert!(h.ok(&["key", "test"]).contains("KIRO PRO+"));
+    let (status, text) = h.ask("use a tool").await;
+    assert_eq!(status, 200);
+    assert!(
+        text.contains(r#""name":"Read""#) && text.contains(r#""stop_reason":"tool_use""#),
+        "{text}"
+    );
+    assert!(text.contains(r#"{\"path\":\"a.rs\"}"#), "{text}");
+    let row = &h.history().await[0];
+    assert_eq!(
+        (&row["status"], &row["mode"], &row["reported_credits"]),
+        (&json!(200), &json!("local"), &json!(0.25))
+    );
+    // The same request again is answered from memory, without paying twice.
+    h.seen.take();
+    assert_eq!(h.ask("use a tool").await.0, 200);
+    assert!(h.seen.take().is_empty());
+
+    let status = h.ok(&["status"]);
+    assert!(
+        status.contains("đang chạy") && status.contains("thẳng tới Kiro"),
+        "{status}"
+    );
+    assert!(h.ok(&["logs"]).contains("claude-sonnet-4.5"));
+    h.ok(&["stop"]);
+    assert!(h.ok(&["status"]).contains("đang tắt"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn switching_routes_between_requests_and_no_secret_in_any_log() {
+    let h = Hydra::new().await;
+    let proxy = Router::new().fallback(any(fake_proxy)).with_state(h.seen.clone());
+    let proxy = listen("127.0.0.1", proxy).await;
+    let gateway = Router::new()
+        .route("/v1/messages", post(fake_gateway))
+        .route(
+            "/v1/models",
+            get(|| async { r#"{"data":[{"id":"big"},{"id":"small"}]}"# }),
+        )
+        .with_state(h.seen.clone());
+    let gateway = listen("127.0.0.1", gateway).await;
+    h.ok(&["ensure"]);
+    h.set_key().await;
+    let entry = json!({ "name": "Văn phòng", "url": format!("http://127.0.0.1:{proxy}"), "username": "an" });
+    let id = h
+        .api(
+            "POST",
+            "/api/connections/proxies",
+            Some(json!({ "entry": entry, "password": "wrong" })),
+        )
+        .await["id"]
+        .clone();
+    let env = json!({ "env": { "ANTHROPIC_BASE_URL": format!("http://127.0.0.1:{gateway}"), "ANTHROPIC_AUTH_TOKEN": GATEWAY_TOKEN, "ANTHROPIC_DEFAULT_SONNET_MODEL": "big" } });
+    let gw = h
+        .api(
+            "POST",
+            "/api/connections/gateways",
+            Some(json!({ "entry": { "name": "tg-gateway" }, "env": env.to_string() })),
+        )
+        .await["id"]
+        .clone();
+    let use_mode = |mode: &'static str, id: Value| {
+        let h = &h;
+        async move {
+            h.api(
+                "PUT",
+                "/api/connections",
+                Some(json!({ "mode": mode, "id": id, "connect": false })),
+            )
+            .await
+        }
+    };
+    let test = |kind: &'static str, id: Value| {
+        let h = &h;
+        async move {
+            h.api("POST", "/api/connections/test", Some(json!({ "kind": kind, "id": id })))
+                .await
+        }
+    };
+
+    // Local.
+    assert_eq!(h.ask("one").await.0, 200);
+    assert_eq!(h.seen.take(), ["kiro one"]);
+    if cfg!(not(target_os = "macos")) {
+        // Wrong proxy password: a clear 407, and nothing goes to Kiro directly.
+        use_mode("proxy", id.clone()).await;
+        let (status, text) = h.ask("two").await;
+        assert_eq!(status, 502);
+        assert!(text.contains("407") && text.contains("Văn phòng"), "{text}");
+        assert_eq!(h.seen.take(), ["proxy 407"]);
+        let t = test("proxy", id.clone()).await;
+        assert!(
+            t["ok"] == false && t["message"].as_str().unwrap().contains("407"),
+            "{t}"
+        );
+        // Right password.
+        let mut entry = entry.clone();
+        entry["id"] = id.clone();
+        h.api(
+            "POST",
+            "/api/connections/proxies",
+            Some(json!({ "entry": entry, "password": PROXY_PASSWORD })),
+        )
+        .await;
+        assert_eq!(test("proxy", id.clone()).await["ok"], true);
+        h.seen.take();
+        assert_eq!(h.ask("three").await.0, 200);
+        assert_eq!(h.seen.take(), ["proxy ok", "kiro three"]);
+    }
+    // Gateway: its own model name and token, the client's headers, its answer unchanged.
+    assert_eq!(test("gateway", gw.clone()).await["message"], "2 model");
+    use_mode("gateway", gw.clone()).await;
+    let (status, text) = h.ask("four").await;
+    assert!(status == 200 && text.contains("từ gateway"), "{text}");
+    assert_eq!(h.seen.take(), ["gateway big beta=b1"]);
+    let row = h.history().await[0].clone();
+    assert_eq!(
+        (&row["mode"], &row["route"], &row["input_tokens"], &row["output_tokens"]),
+        (&json!("gateway"), &json!("tg-gateway"), &json!(12), &json!(3))
+    );
+    // Unreachable gateway.
+    let dead =
+        json!({ "entry": { "id": gw, "name": "tg-gateway", "url": "http://127.0.0.1:9" }, "token": GATEWAY_TOKEN });
+    h.api("POST", "/api/connections/gateways", Some(dead)).await;
+    let (status, text) = h.ask("five").await;
+    assert!(status == 502 && text.contains("gateway_unreachable"), "{text}");
+    use_mode("local", Value::Null).await;
+    assert_eq!(h.ask("six").await.0, 200);
+    if cfg!(not(target_os = "macos")) {
+        // tg-hydra must not be its own gateway.
+        let own = json!({ "entry": { "url": h.config.base_url() } });
+        let r = h
+            .http
+            .post(h.url("/api/connections/gateways"))
+            .bearer_auth(&h.config.key)
+            .json(&own)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400);
+    }
+
+    let logs = h.ok(&["logs", "-n", "100"]);
+    assert!(
+        logs.contains("local") && logs.contains("gateway:tg-gateway") && logs.contains("proxy:Văn phòng"),
+        "{logs}"
+    );
+    let mut stored = logs + &std::fs::read_to_string(h.dir("hydra/server.log")).unwrap();
+    h.ok(&["stop"]);
+    for f in ["hydra.db", "hydra.db-wal"] {
+        stored += &String::from_utf8_lossy(&std::fs::read(h.dir("hydra").join(f)).unwrap_or_default());
+    }
+    for secret in [KIRO_KEY, PROXY_PASSWORD, "p%40ss", "YW46", GATEWAY_TOKEN, &h.config.key] {
+        assert!(!stored.contains(secret), "{secret} was stored");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn it_stops_when_idle_and_comes_back_but_not_during_a_turn() {
+    let mut h = Hydra::new().await;
+    h.env.push(("TG_HYDRA_IDLE_MS", "400".into()));
+    h.ok(&["ensure"]);
+    h.set_key().await;
+    let up = || async { h.http.get(h.url("/health")).send().await.is_ok() };
+    // A request that takes longer than the idle time keeps the server up.
+    let slow = tokio::spawn(h.message("slow").send());
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert!(up().await);
+    // The client leaves: Kiro's connection is closed too, and the row says so.
+    slow.abort();
+    drop(slow);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let row = h.history().await[0].clone();
+    assert_eq!(
+        (&row["status"], &row["error_code"]),
+        (&json!(499), &json!("client_disconnect"))
+    );
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert!(!up().await, "idle server stopped");
+    h.ok(&["ensure"]);
+    assert_eq!(h.ask("hello").await.0, 200, "same key and settings after a restart");
+
+    // An answer that calls a tool leaves the turn open: the user may take a while to allow it.
+    let r = h
+        .message("use a tool")
+        .header("x-claude-code-session-id", "0f8fad5b-d9cb-469f-a165-70867728950e");
+    assert_eq!(
+        r.send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap()
+            .matches("tool_use")
+            .count(),
+        2
+    );
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert!(up().await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn setup_and_uninstall_leave_claude_settings_as_they_were() {
+    let h = Hydra::new().await;
+    let file = h.dir("claude/settings.json");
+    let original = "{\"theme\":\"dark\",   \"env\":{\"ANTHROPIC_BASE_URL\":\"https://old\"}}";
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, original).unwrap();
+    let out = h.ok(&["setup"]);
+    assert!(out.contains("tg-hydra key set"), "{out}");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(v["env"]["ANTHROPIC_BASE_URL"], h.config.base_url());
+    let hook = v["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap();
+    assert!(hook.contains("bin/tg-hydra") && hook.ends_with(" ensure"), "{hook}");
+    // The hook works as written, from a shell, after the server stopped.
+    h.ok(&["stop"]);
+    if cfg!(unix) {
+        let mut shell = Command::new("sh");
+        shell.args(["-c", hook]).envs(h.env.iter().map(|(k, v)| (*k, v)));
+        assert!(shell.output().unwrap().status.success());
+        assert!(h.http.get(h.url("/health")).send().await.is_ok());
+    }
+    // "Off" removes it, a mode brings it back.
+    h.ok(&["mode", "off"]);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+    h.ok(&["mode", "local"]);
+    assert!(h.ok(&["status"]).contains("đi qua tg-hydra"));
+    h.ok(&["uninstall"]);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn strangers_are_refused() {
+    let h = Hydra::new().await;
+    h.ok(&["ensure"]);
+    let get = |path: &str| h.http.get(h.url(path));
+    let status = |r: reqwest::RequestBuilder| async { r.send().await.unwrap().status().as_u16() };
+    assert_eq!(status(get("/api/requests")).await, 401);
+    assert_eq!(status(get("/v1/models")).await, 401);
+    assert_eq!(status(get("/api/requests").bearer_auth("wrong")).await, 401);
+    let key = &h.config.key;
+    assert_eq!(status(get("/v1/models").header("x-api-key", key)).await, 200);
+    assert_eq!(
+        status(
+            get("/api/requests")
+                .bearer_auth(key)
+                .header("host", "evil.example:8787")
+        )
+        .await,
+        403
+    );
+    assert_eq!(status(get("/health").header("host", "evil.example")).await, 403);
+    assert_eq!(
+        status(
+            get("/api/requests")
+                .bearer_auth(key)
+                .header("origin", "https://evil.example")
+        )
+        .await,
+        403
+    );
+    // Another program on the port: named, not killed, and never exit code 2.
+    h.ok(&["stop"]);
+    let other = std::net::TcpListener::bind(("127.0.0.1", h.config.port)).unwrap();
+    std::thread::spawn(move || {
+        for s in other.incoming().flatten() {
+            use std::io::{Read, Write};
+            let mut s = s;
+            let _ = s.read(&mut [0; 512]);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi");
+        }
+    });
+    let o = h.run(&["ensure"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("chương trình khác"));
+}

@@ -6,12 +6,12 @@ Server chạy trên máy, tự bật khi gõ `claude`, chuyển yêu cầu lên 
 | --- | --- | --- |
 | A | Lõi Rust (chuyển từ tg-gateway), server, đăng nhập Kiro bằng API key hoặc Kiro IDE, lệnh CLI, hook tự bật | So với dữ liệu mẫu ghi từ bản TypeScript (`scripts/golden.mjs`), Kiro giả |
 | B | 4 cách kết nối: Local, Proxy, Gateway, Tắt | Proxy/gateway giả, sai mật khẩu phải báo 407 |
-| C | Dashboard: tổng quan, log trực tiếp, lịch sử, kết nối, cài đặt | Build, chạy thật trong trình duyệt |
-| D | App desktop Tauri 2 | Build Linux, chạy trên màn hình ảo |
+| C | App desktop viết 100% bằng Rust (egui): tổng quan, log trực tiếp, lịch sử, kết nối, cài đặt | Chạy trên màn hình ảo, chụp ảnh từng màn |
+| D | Biểu tượng ở khay hệ thống, đóng gói 3 hệ điều hành | GitHub Actions |
 | E | README, CI | GitHub Actions |
 
 Cấu trúc: `crates/hydra-core` (toàn bộ logic), `crates/tg-hydra` (lệnh và server),
-`src-tauri` (app desktop, chỉ là cửa sổ), `web` (giao diện).
+`crates/tg-hydra-app` (app desktop, gọi server qua HTTP trên máy).
 
 Khác tg-gateway có chủ đích:
 

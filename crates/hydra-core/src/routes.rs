@@ -92,8 +92,6 @@ pub struct GatewayEntry {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Connections {
-    /// Claude Code does not go through tg-hydra; sessions already open still use `mode`.
-    pub off: bool,
     pub mode: Mode,
     /// "system" or a proxy id.
     pub proxy: String,

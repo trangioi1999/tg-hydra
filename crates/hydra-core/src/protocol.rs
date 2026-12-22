@@ -500,7 +500,7 @@ pub fn prepare(body: &Value, mode: ApiMode, settings: &Settings) -> Result<Prepa
     }
     pair_tools(&mut history, &names);
     tool_names.retain(|kiro, client| kiro != client);
-    tool_sizes.sort_by(|a, b| b.tokens.cmp(&a.tokens));
+    tool_sizes.sort_by_key(|t| std::cmp::Reverse(t.tokens));
     let mut prepared = Prepared {
         model,
         conversation: Conversation {
