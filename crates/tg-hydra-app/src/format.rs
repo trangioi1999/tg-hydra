@@ -183,7 +183,7 @@ pub fn step(s: &Value) -> (&str, String) {
 /// What to do about an error, when there is something to do.
 pub fn hint(code: &str) -> Option<&'static str> {
     Some(match code {
-        "credentials_missing" => "Mở Cài đặt → Đăng nhập Kiro để dán API key.",
+        "credentials_missing" => "Mở Cài đặt, mục Đăng nhập Kiro, để dán API key.",
         "proxy_auth" => "Mở Kết nối, sửa tài khoản hoặc mật khẩu của proxy rồi bấm Kiểm tra.",
         "proxy_unreachable" | "proxy_refused" => "Kiểm tra địa chỉ, cổng của proxy trong Kết nối.",
         "gateway_unreachable" => "Kiểm tra địa chỉ gateway trong Kết nối.",

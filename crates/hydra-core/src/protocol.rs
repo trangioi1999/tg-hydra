@@ -268,7 +268,7 @@ pub fn prepare(body: &Value, mode: ApiMode, settings: &Settings) -> Result<Prepa
     let model = model_id(raw_model);
     if !settings.models.iter().any(|m| model_id(m) == model) {
         return invalid(format!(
-            "Model {model} chưa được bật. Thêm nó trong Cài đặt → Chung → Model."
+            "Model {model} chưa được bật. Thêm nó trong Cài đặt, mục Model."
         ));
     }
     if body.get("stream").is_some_and(|s| !s.is_boolean()) {

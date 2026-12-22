@@ -279,7 +279,8 @@ pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     frame
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            add(ui)
+            // Columns justify their text otherwise.
+            ui.vertical(add).inner
         })
         .inner
 }

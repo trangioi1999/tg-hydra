@@ -265,7 +265,7 @@ impl Kiro {
         if sign_in == SignIn::ApiKey {
             let key = self.api_key()?;
             let (access, _) = key.ok_or_else(|| {
-                missing("Chưa có API key của Kiro. Mở tg-hydra → Cài đặt để dán key, hoặc chạy: tg-hydra key set")
+                missing("Chưa có API key của Kiro. Mở tg-hydra, vào Cài đặt để dán key, hoặc chạy: tg-hydra key set")
             })?;
             return Ok(Token {
                 access,
