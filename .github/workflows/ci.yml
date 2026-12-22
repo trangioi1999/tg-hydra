@@ -51,6 +51,24 @@ jobs:
         run: cargo test --locked
       - name: Build
         run: cargo build --release --locked
+      # The real window on this system's desktop. The picture goes into the log.
+      - name: Open the app
+        if: runner.os != 'Linux'
+        timeout-minutes: 3
+        run: |
+          export TG_HYDRA_HOME="$RUNNER_TEMP/hydra" CLAUDE_CONFIG_DIR="$RUNNER_TEMP/claude" TG_HYDRA_SECRETS=file
+          target/release/tg-hydra-app & app=$!
+          sleep 12
+          kill -0 $app || { echo "::error::the app ended by itself"; exit 1; }
+          target/release/tg-hydra status | tee status.txt
+          grep -q "đang chạy" status.txt
+          if [ "$RUNNER_OS" = macOS ]; then
+            screencapture -x shot.png && sips -Z 1100 shot.png > /dev/null
+          else
+            powershell -NoProfile -Command 'Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $b=[System.Windows.Forms.SystemInformation]::VirtualScreen; $i=New-Object System.Drawing.Bitmap $b.Width,$b.Height; [System.Drawing.Graphics]::FromImage($i).CopyFromScreen($b.Location,[System.Drawing.Point]::Empty,$b.Size); $i.Save("shot.png")'
+          fi
+          echo "SHOT-BEGIN"; openssl base64 -in shot.png; echo "SHOT-END"
+          kill $app; target/release/tg-hydra stop
       - name: Package
         run: |
           mkdir -p dist
