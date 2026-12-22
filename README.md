@@ -33,7 +33,7 @@ Linux cần `libxkbcommon-x11` (Ubuntu: `sudo apt install libxkbcommon-x11-0`) v
 
 ### Tự build
 
-Cần Rust 1.95 trở lên.
+Cần Rust 1.95 trở lên. Linux cần thêm `libdbus-1-dev`.
 
 ```bash
 cargo build --release

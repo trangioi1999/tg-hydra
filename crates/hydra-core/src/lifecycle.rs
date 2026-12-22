@@ -188,10 +188,28 @@ fn spawn(dir: &Path, exe: &Path) -> io::Result<Child> {
     {
         const DETACHED: u32 = 0x0000_0008 | 0x0000_0200 | 0x0800_0000;
         std::os::windows::process::CommandExt::creation_flags(&mut command, DETACHED);
+        keep_own_pipes();
     }
     command
         .spawn()
         .map_err(|e| io::Error::other(format!("Không chạy được {}: {e}", exe.display())))
+}
+
+/// A new process on Windows receives every handle marked as inheritable, among them the pipes
+/// this program was given. The server would hold them open, and whoever started the hook
+/// would wait for their end until the server stops.
+#[cfg(windows)]
+fn keep_own_pipes() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+    for handle in [
+        io::stdin().as_raw_handle(),
+        io::stdout().as_raw_handle(),
+        io::stderr().as_raw_handle(),
+    ] {
+        // SAFETY: changes a flag on this process's own handles; an invalid one only fails.
+        unsafe { SetHandleInformation(handle.cast(), HANDLE_FLAG_INHERIT, 0) };
+    }
 }
 
 /// Stops the server and waits for the port to be free. False when it refused because
