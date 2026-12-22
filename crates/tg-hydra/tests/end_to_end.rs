@@ -131,6 +131,16 @@ async fn fake_gateway(State(seen): State<Seen>, h: HeaderMap, body: String) -> R
     ([("content-type", "text/event-stream")], text).into_response()
 }
 
+/// 127.0.0.2 is this machine too, but not on the list that always skips a proxy. macOS has
+/// it only after `sudo ifconfig lo0 alias 127.0.0.2`; without it the proxy steps are left out.
+fn kiro_ip() -> &'static str {
+    if std::net::TcpListener::bind("127.0.0.2:0").is_ok() {
+        "127.0.0.2"
+    } else {
+        "127.0.0.1"
+    }
+}
+
 struct Hydra {
     temp: tempfile::TempDir,
     config: Config,
@@ -146,12 +156,7 @@ impl Drop for Hydra {
 impl Hydra {
     async fn new() -> Hydra {
         let seen = Seen::default();
-        // 127.0.0.2 is this machine too, but not on the list that always skips a proxy.
-        let ip = if cfg!(target_os = "macos") {
-            "127.0.0.1"
-        } else {
-            "127.0.0.2"
-        };
+        let ip = kiro_ip();
         let usage = json!({ "subscriptionInfo": { "subscriptionTitle": "KIRO PRO+" }, "usageBreakdownList": [{ "currentUsage": 5, "usageLimit": 2000 }] });
         let kiro = Router::new()
             .route("/generateAssistantResponse", post(fake_kiro))
@@ -376,7 +381,8 @@ async fn switching_routes_between_requests_and_no_secret_in_any_log() {
     // Local.
     assert_eq!(h.ask("one").await.0, 200);
     assert_eq!(h.seen.take(), ["kiro one"]);
-    if cfg!(not(target_os = "macos")) {
+    let through_proxy = kiro_ip() == "127.0.0.2";
+    if through_proxy {
         // Wrong proxy password: a clear 407, and nothing goes to Kiro directly.
         use_mode("proxy", id.clone()).await;
         let (status, text) = h.ask("two").await;
@@ -421,25 +427,21 @@ async fn switching_routes_between_requests_and_no_secret_in_any_log() {
     assert!(status == 502 && text.contains("gateway_unreachable"), "{text}");
     use_mode("local", Value::Null).await;
     assert_eq!(h.ask("six").await.0, 200);
-    if cfg!(not(target_os = "macos")) {
-        // tg-hydra must not be its own gateway.
-        let own = json!({ "entry": { "url": h.config.base_url() } });
-        let r = h
-            .http
-            .post(h.url("/api/connections/gateways"))
-            .bearer_auth(&h.config.key)
-            .json(&own)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r.status(), 400);
-    }
+    // tg-hydra must not be its own gateway.
+    let own = json!({ "entry": { "url": h.config.base_url() } });
+    let r = h
+        .http
+        .post(h.url("/api/connections/gateways"))
+        .bearer_auth(&h.config.key)
+        .json(&own)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
 
     let logs = h.ok(&["logs", "-n", "100"]);
-    assert!(
-        logs.contains("local") && logs.contains("gateway:tg-gateway") && logs.contains("proxy:Văn phòng"),
-        "{logs}"
-    );
+    assert!(logs.contains("local") && logs.contains("gateway:tg-gateway"), "{logs}");
+    assert_eq!(logs.contains("proxy:Văn phòng"), through_proxy, "{logs}");
     let mut stored = logs + &std::fs::read_to_string(h.dir("hydra/server.log")).unwrap();
     h.ok(&["stop"]);
     for f in ["hydra.db", "hydra.db-wal"] {
@@ -453,13 +455,13 @@ async fn switching_routes_between_requests_and_no_secret_in_any_log() {
 #[tokio::test(flavor = "multi_thread")]
 async fn it_stops_when_idle_and_comes_back_but_not_during_a_turn() {
     let mut h = Hydra::new().await;
-    h.env.push(("TG_HYDRA_IDLE_MS", "400".into()));
+    h.env.push(("TG_HYDRA_IDLE_MS", "700".into()));
     h.ok(&["ensure"]);
     h.set_key().await;
     let up = || async { h.http.get(h.url("/health")).send().await.is_ok() };
     // A request that takes longer than the idle time keeps the server up.
     let slow = tokio::spawn(h.message("slow").send());
-    tokio::time::sleep(Duration::from_millis(1200)).await;
+    tokio::time::sleep(Duration::from_millis(1700)).await;
     assert!(up().await);
     // The client leaves: Kiro's connection is closed too, and the row says so.
     slow.abort();
@@ -470,7 +472,7 @@ async fn it_stops_when_idle_and_comes_back_but_not_during_a_turn() {
         (&row["status"], &row["error_code"]),
         (&json!(499), &json!("client_disconnect"))
     );
-    tokio::time::sleep(Duration::from_millis(1200)).await;
+    tokio::time::sleep(Duration::from_millis(1700)).await;
     assert!(!up().await, "idle server stopped");
     h.ok(&["ensure"]);
     assert_eq!(h.ask("hello").await.0, 200, "same key and settings after a restart");
@@ -490,7 +492,7 @@ async fn it_stops_when_idle_and_comes_back_but_not_during_a_turn() {
             .count(),
         2
     );
-    tokio::time::sleep(Duration::from_millis(1200)).await;
+    tokio::time::sleep(Duration::from_millis(1700)).await;
     assert!(up().await);
 }
 

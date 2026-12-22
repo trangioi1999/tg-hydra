@@ -26,7 +26,25 @@ pub enum Found {
 
 /// One blocking HTTP call to this machine; no client library, so `ensure` starts fast.
 pub fn call(port: u16, method: &str, path: &str, key: &str, body: &str, wait: Duration) -> io::Result<(u16, String)> {
-    let mut s = TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)), wait)?;
+    exchange(connect(port)?, port, method, path, key, body, wait)
+}
+/// Whether someone listens is known at once on this machine, except that Windows tries a
+/// closed port again for two seconds before it says so.
+fn connect(port: u16) -> io::Result<TcpStream> {
+    TcpStream::connect_timeout(
+        &SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+        Duration::from_millis(300),
+    )
+}
+fn exchange(
+    mut s: TcpStream,
+    port: u16,
+    method: &str,
+    path: &str,
+    key: &str,
+    body: &str,
+    wait: Duration,
+) -> io::Result<(u16, String)> {
     s.set_read_timeout(Some(wait))?;
     s.set_write_timeout(Some(wait))?;
     let auth = if key.is_empty() {
@@ -73,8 +91,12 @@ pub fn follow(config: &Config, tail: u16, mut each: impl FnMut(Value) -> bool) -
 }
 
 pub fn find(config: &Config) -> Found {
+    let Ok(stream) = connect(config.port) else {
+        return Found::Nothing;
+    };
     // `touch` counts as use: a server about to stop for idleness stays.
-    match call(config.port, "GET", "/health?touch=1", "", "", Duration::from_secs(2)) {
+    let path = "/health?touch=1";
+    match exchange(stream, config.port, "GET", path, "", "", Duration::from_secs(2)) {
         Ok((200, body)) => {
             let v: Value = serde_json::from_str(&body).unwrap_or_default();
             let text = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_owned();
@@ -88,18 +110,9 @@ pub fn find(config: &Config) -> Found {
                 Found::Other
             }
         }
-        Ok(_) => Found::Other,
-        // Nobody listens, or a server that is just closing.
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset
-            ) =>
-        {
-            Found::Nothing
-        }
-        Err(e) if e.kind() == io::ErrorKind::TimedOut && cfg!(windows) => Found::Nothing,
-        Err(_) => Found::Other,
+        // A server that is just closing.
+        Err(e) if e.kind() == io::ErrorKind::ConnectionReset => Found::Nothing,
+        _ => Found::Other,
     }
 }
 

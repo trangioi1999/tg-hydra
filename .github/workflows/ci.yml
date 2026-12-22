@@ -43,6 +43,9 @@ jobs:
         run: cargo fmt --all --check
       - name: Clippy
         run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Second loopback address, for the proxy tests
+        if: runner.os == 'macOS'
+        run: sudo ifconfig lo0 alias 127.0.0.2 up
       - name: Tests
         timeout-minutes: 15
         run: cargo test --locked
