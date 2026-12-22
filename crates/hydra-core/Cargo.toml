@@ -16,7 +16,7 @@ crc32fast = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 percent-encoding = "2"
 regex = "1"
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "socks", "json", "system-proxy", "http2"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "socks", "json", "http2"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 rust-embed = { version = "8", features = ["mime-guess"] }
 sha2 = "0.10"
