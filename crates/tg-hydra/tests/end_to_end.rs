@@ -15,6 +15,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const KIRO_KEY: &str = "ksk_test_secret_1234";
+/// A key whose credit is used up, and what Kiro CLI has saved.
+const EMPTY_KEY: &str = "ksk_test_empty_5678";
+const CLI_TOKEN: &str = "cli-access-token";
 const PROXY_PASSWORD: &str = "p@ss:word";
 const GATEWAY_TOKEN: &str = "gw-secret-token";
 
@@ -40,8 +43,16 @@ async fn listen(ip: &str, app: Router) -> u16 {
 /// Kiro: streams text, calls the tool "Read" when the last message says so, waits on "slow".
 async fn fake_kiro(State(seen): State<Seen>, h: HeaderMap, body: String) -> Response {
     let v: Value = serde_json::from_str(&body).unwrap();
-    if h["authorization"] != format!("Bearer {KIRO_KEY}").as_str() || h["tokentype"] != "API_KEY" {
-        return StatusCode::FORBIDDEN.into_response();
+    let key = h.get("tokentype").is_some_and(|t| t == "API_KEY");
+    match h["authorization"].to_str().unwrap().trim_start_matches("Bearer ") {
+        KIRO_KEY if key => {}
+        CLI_TOKEN if !key && v["profileArn"] == "arn:p" => seen.add("cli"),
+        EMPTY_KEY if key => {
+            seen.add("empty");
+            let reason = json!({ "message": "limit", "reason": "MONTHLY_REQUEST_COUNT" });
+            return (StatusCode::PAYMENT_REQUIRED, reason.to_string()).into_response();
+        }
+        _ => return StatusCode::FORBIDDEN.into_response(),
     }
     let current = &v["conversationState"]["currentMessage"]["userInputMessage"];
     let text = current["content"].as_str().unwrap().to_owned();
@@ -179,6 +190,11 @@ impl Hydra {
             ("HOME", path("home")),
             ("USERPROFILE", path("home")),
             ("CLAUDE_CONFIG_DIR", path("claude")),
+            // Where Claude Desktop and Kiro CLI keep their files.
+            ("XDG_CONFIG_HOME", path("config")),
+            ("LOCALAPPDATA", path("local")),
+            ("APPDATA", path("roaming")),
+            ("TG_HYDRA_KIRO_CLI_DB", path("kiro-cli.sqlite3")),
             ("TG_HYDRA_HOME", path("hydra")),
             ("TG_HYDRA_SECRETS", "file".into()),
             ("TG_HYDRA_TEST_KIRO", format!("http://{ip}:{kiro}")),
@@ -572,4 +588,100 @@ async fn strangers_are_refused() {
     let o = h.run(&["ensure"]);
     assert_eq!(o.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&o.stderr).contains("chương trình khác"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_next_account_takes_over_when_the_first_is_out_of_credit() {
+    let h = Hydra::new().await;
+    h.ok(&["ensure"]);
+    h.api("PUT", "/api/kiro", Some(json!({ "apiKey": EMPTY_KEY }))).await;
+    let (status, text) = h.ask("one").await;
+    assert!(status == 402 && text.contains("hết credit"), "{status} {text}");
+    // Kiro CLI is not logged in yet: said in the list, and passed over by requests.
+    let out = h.ok(&["account", "add", "cli"]);
+    assert!(out.contains("Kiro CLI") && out.contains("kiro-cli login"), "{out}");
+    let db = rusqlite::Connection::open(h.dir("kiro-cli.sqlite3")).unwrap();
+    db.execute_batch("CREATE TABLE auth_kv (key TEXT PRIMARY KEY, value TEXT)")
+        .unwrap();
+    let login = json!({ "access_token": CLI_TOKEN, "refresh_token": "r", "expires_at": "2099-01-01T00:00:00Z", "profile_arn": "arn:p" });
+    db.execute(
+        "INSERT INTO auth_kv VALUES('kirocli:social:token',?)",
+        [login.to_string()],
+    )
+    .unwrap();
+    h.seen.take();
+    assert_eq!(h.ask("two").await.0, 200);
+    assert_eq!(h.seen.take(), ["empty", "cli", "kiro two"]);
+    assert_eq!(h.history().await[0]["account"], "Kiro CLI");
+    // The order and what is switched off are the user's.
+    h.ok(&["account", "first", "kiro cli"]);
+    h.ok(&["account", "off", "API key"]);
+    let out = h.ok(&["status"]);
+    assert!(
+        out.contains("1. Kiro CLI (Kiro CLI): sẵn sàng") && out.contains("2. API key (API key): đang tắt"),
+        "{out}"
+    );
+    // Kept over a restart.
+    h.ok(&["stop"]);
+    h.ok(&["ensure"]);
+    assert_eq!(h.ask("three").await.0, 200);
+    assert_eq!(h.seen.take(), ["cli", "kiro three"]);
+    h.ok(&["account", "remove", "Kiro CLI"]);
+    assert_eq!(h.ask("four").await.0, 503, "the only one left is off");
+    assert!(!h.run(&["account", "remove", "nobody"]).status.success());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_desktop_gets_its_key_from_a_command_that_starts_the_server() {
+    let h = Hydra::new().await;
+    h.ok(&["ensure"]);
+    let o = h.run(&["desktop", "on"]);
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("Chưa thấy Claude Desktop"));
+    // The app's folder, as each system has it.
+    let base = if cfg!(windows) {
+        h.dir("local")
+    } else if cfg!(target_os = "macos") {
+        h.dir("home/Library/Application Support")
+    } else {
+        h.dir("config")
+    };
+    std::fs::create_dir_all(base.join("Claude")).unwrap();
+    let file = base.join("Claude/claude_desktop_config.json");
+    let original = r#"{"mcpServers":{}}"#;
+    std::fs::write(&file, original).unwrap();
+    assert!(h.ok(&["desktop", "on"]).contains("đi qua tg-hydra"));
+    h.set_key().await;
+
+    // What the app does at its start: read the configuration, run the helper, list models.
+    let read = |p: PathBuf| serde_json::from_str::<Value>(&std::fs::read_to_string(p).unwrap()).unwrap();
+    let library = base.join("Claude-3p/configLibrary");
+    let id = read(library.join("_meta.json"))["appliedId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let profile = read(library.join(format!("{id}.json")));
+    h.ok(&["stop"]);
+    let mut helper = Command::new(profile["inferenceCredentialHelper"].as_str().unwrap());
+    helper.arg(profile["inferenceCredentialHelperArgs"][0].as_str().unwrap());
+    let o = helper.envs(h.env.iter().map(|(k, v)| (*k, v))).output().unwrap();
+    let key = String::from_utf8(o.stdout).unwrap();
+    assert_eq!(key.trim(), h.config.key, "nothing else may be printed");
+    let url = profile["inferenceGatewayBaseUrl"].as_str().unwrap();
+    let model = &profile["inferenceModels"][0];
+    let body = json!({ "model": model, "max_tokens": 10, "messages": [{ "role": "user", "content": "hello" }] });
+    let r = h.http.post(format!("{url}/v1/messages")).bearer_auth(key.trim());
+    let r = r.json(&body).send().await.unwrap();
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+
+    assert!(h.ok(&["status"]).contains("Claude Desktop"));
+    // A new list of models reaches the app's configuration.
+    let mut s = h.api("GET", "/api/settings", None).await["settings"].clone();
+    s["models"] = json!(["claude-haiku-4.5"]);
+    s["compactModel"] = json!("claude-haiku-4.5");
+    h.api("PUT", "/api/settings", Some(s)).await;
+    let profile = read(library.join(format!("{id}.json")));
+    assert_eq!(profile["inferenceModels"], json!(["claude-haiku-4-5"]));
+    h.ok(&["desktop", "off"]);
+    assert_eq!(read(file), json!({ "mcpServers": {} }));
+    assert!(!library.join(format!("{id}.json")).exists());
 }

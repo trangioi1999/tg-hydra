@@ -230,6 +230,9 @@ fn credits(ui: &mut Ui, usage: Option<&Value>, error: Option<&str>, d: &Value) {
         ui.set_min_height(148.0);
         let plan = usage.map(|u| text(u, "plan")).unwrap_or_default();
         heading(ui, if plan.is_empty() { "Hạn mức Kiro" } else { plan });
+        if let Some(account) = usage.and_then(|u| u["account"].as_str()) {
+            muted(ui, format!("Tài khoản: {account}"));
+        }
         if let Some(e) = error {
             muted(ui, e);
         }

@@ -131,6 +131,7 @@ impl Filter {
                 "client",
                 "model",
                 "route",
+                "account",
                 "error_code",
                 "agent",
                 "claude_session",
@@ -164,6 +165,11 @@ impl Db {
     }
     fn init(c: Connection) -> Result<Db> {
         c.execute_batch(SCHEMA)?;
+        // Added after 0.1.0.
+        let sql = "SELECT COUNT(*) FROM pragma_table_info('requests') WHERE name='account'";
+        if c.query_row(sql, [], |r| r.get::<_, i64>(0))? == 0 {
+            c.execute("ALTER TABLE requests ADD COLUMN account TEXT", [])?;
+        }
         Ok(Db(Mutex::new(c)))
     }
     fn conn(&self) -> MutexGuard<'_, Connection> {

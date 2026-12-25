@@ -1,4 +1,4 @@
-use crate::api::Api;
+use crate::api::{Api, Load};
 use crate::app::{Ask, Hydra, stops};
 use crate::format::{moment, num, number, text};
 use crate::theme::{medium, mono, palette, regular, semibold};
@@ -17,6 +17,7 @@ use std::collections::HashSet;
 pub struct Connect {
     testing: HashSet<String>,
     form: Option<Form>,
+    desktop: Load,
 }
 #[derive(Default)]
 struct Form {
@@ -121,6 +122,8 @@ impl Hydra {
             ui.add_space(12.0);
             self.entries(ui, &c, true);
             ui.add_space(12.0);
+            self.desktop(ui, api);
+            ui.add_space(12.0);
             card(ui, |ui| {
                 heading(ui, "Nối công cụ khác");
                 muted(
@@ -145,6 +148,76 @@ impl Hydra {
         });
         let ctx = ui.ctx().clone();
         self.entry_form(&ctx, &c);
+    }
+
+    fn desktop(&mut self, ui: &mut Ui, api: &Api) {
+        let d = self.connect.desktop.show(api, "/api/desktop");
+        let p = palette(ui);
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                heading(ui, "Claude Desktop");
+                let Some(d) = &d else { return };
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if d["connected"] == true {
+                        if button(ui, "Gỡ", Look::Danger).clicked() {
+                            self.ask_desktop(false);
+                        }
+                        status(ui, p.good, "Đã nối");
+                    } else {
+                        if d["installed"] == true {
+                            if button(ui, "Nối", Look::Primary).clicked() {
+                                self.ask_desktop(true);
+                            }
+                        } else if button(ui, "Kiểm tra lại", Look::Normal).clicked() {
+                            self.connect.desktop.refresh();
+                        }
+                    }
+                });
+            });
+            muted(
+                ui,
+                match &d {
+                    Some(d) if d["connected"] == true => {
+                        "App đi theo Local, Proxy hoặc Gateway chọn ở trên. Đổi giữa chừng không cần mở lại app."
+                    }
+                    Some(d) if d["installed"] != true => {
+                        "Chưa thấy Claude Desktop trên máy này. Cài rồi mở app một lần, sau đó kiểm tra lại."
+                    }
+                    _ => "Cho Cowork và Code trong app Claude Desktop dùng chung server và tài khoản Kiro này.",
+                },
+            );
+            if let Some(e) = &self.connect.desktop.error {
+                notice(ui, e, true);
+            }
+        });
+    }
+    fn ask_desktop(&mut self, on: bool) {
+        let after = "Thoát hẳn Claude Desktop (cả biểu tượng ở khay) rồi mở lại để áp dụng.";
+        let what = if on {
+            "Thêm một cấu hình TG Hydra vào Claude Desktop và chọn nó. App sẽ chuyển sang chế độ dùng server riêng, không dùng tài khoản Claude của bạn cho tới khi gỡ."
+        } else {
+            "Xoá cấu hình TG Hydra khỏi Claude Desktop và trả lại lựa chọn trước đó."
+        };
+        self.ask = Some(Ask {
+            title: if on {
+                "Nối Claude Desktop?"
+            } else {
+                "Gỡ khỏi Claude Desktop?"
+            }
+            .into(),
+            text: format!("{what} {after}"),
+            yes: if on { "Nối" } else { "Gỡ" },
+            danger: !on,
+            then: Box::new(move |app| {
+                app.run("PUT", "/api/desktop", Some(json!({ "on": on })), move |app, r| {
+                    app.connect.desktop.refresh();
+                    match r {
+                        Ok(_) => app.say(after, false),
+                        Err(e) => app.say(e, true),
+                    }
+                });
+            }),
+        });
     }
 
     fn modes(&mut self, ui: &mut Ui, c: &Value, off: bool) {

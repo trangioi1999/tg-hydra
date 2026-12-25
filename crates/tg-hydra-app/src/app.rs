@@ -457,7 +457,8 @@ impl Hydra {
                             r["latency"].as_f64().filter(|_| state != 0).map_or("—".into(), ms),
                         ),
                     ];
-                    for (name, value) in facts {
+                    let account = r["account"].as_str().map(|a| ("Tài khoản", a.to_owned()));
+                    for (name, value) in facts.into_iter().chain(account) {
                         ui.horizontal(|ui| {
                             ui.allocate_ui_with_layout(vec2(120.0, 18.0), Layout::left_to_right(Align::Center), |ui| {
                                 ui.set_width(120.0);

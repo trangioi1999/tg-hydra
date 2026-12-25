@@ -1,11 +1,12 @@
 //! The local HTTP server: `/v1/*` for Claude Code, `/api/*` for the desktop app and the CLI.
 //! It listens on 127.0.0.1 only.
+use crate::accounts::{Account, save_key};
 use crate::app::{App, lock, log_row};
 use crate::chat::{Incoming, chat, count_tokens, error_body, gateway_token};
 use crate::context::sha256_hex;
 use crate::db::{Filter, now_ms};
 use crate::error::{HttpError, Result, err, internal};
-use crate::kiro::Link;
+use crate::kiro::{AccountStatus, Link, SignIn};
 use crate::period::range;
 use crate::protocol::{ApiMode, get_str, list};
 use crate::routes::{self, GatewayEntry, Mode, ProxyEntry, Tested, explain, proxy_auth};
@@ -134,6 +135,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/logs", get(logs))
         .route("/api/settings", get(settings).put(save_settings))
         .route("/api/kiro", get(kiro).put(save_kiro))
+        .route("/api/kiro/accounts", post(save_account))
+        .route("/api/kiro/accounts/{id}", axum::routing::delete(delete_account))
+        .route("/api/kiro/order", post(order_accounts))
         .route("/api/usage", get(usage))
         .route("/api/connections", get(connections).put(use_connection))
         .route("/api/connections/proxies", post(save_proxy))
@@ -141,6 +145,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/connections/gateways", post(save_gateway))
         .route("/api/connections/gateways/{id}", axum::routing::delete(delete_gateway))
         .route("/api/connections/test", post(test_connection))
+        .route("/api/desktop", get(desktop).put(use_desktop))
         .route("/api/shutdown", post(shutdown))
         .fallback(any(|| async { missing("Không có địa chỉ này.") }))
         .layer(middleware::from_fn_with_state(app.clone(), guard))
@@ -169,6 +174,12 @@ pub async fn run(app: Arc<App>, listener: TcpListener) -> std::io::Result<()> {
                 }
             }
             let limit = test.unwrap_or(keeper.settings().idle_shutdown_minutes * 60_000);
+            // Claude Desktop starts the server only when it asks for the key again.
+            let limit = if test.is_none() && limit > 0 && crate::desktop::wanted(&keeper.dir) {
+                limit.max(crate::desktop::MIN_IDLE_MS)
+            } else {
+                limit
+            };
             if limit > 0 && keeper.idle_for(limit) {
                 tracing::info!("idle, stopping");
                 keeper.shutdown.cancel();
@@ -345,6 +356,7 @@ async fn export(State(app): Shared, Query(q): Params) -> Result<Response> {
         "started",
         "mode",
         "route",
+        "account",
         "client",
         "agent",
         "claude_session",
@@ -455,7 +467,14 @@ async fn save_settings(State(app): Shared, request: Request) -> Result<Response>
     let s = Settings::validate(body(request).await?)?;
     app.db.save_settings(&s)?;
     let old = std::mem::replace(&mut *lock(&app.settings), s.clone());
-    // Claude Code's model names follow the model list.
+    // The model names of Claude Desktop and Claude Code follow the model list.
+    if old.models != s.models && crate::desktop::wanted(&app.dir) {
+        let app = app.clone();
+        blocking(move || {
+            crate::lifecycle::connect_desktop(&app.dir, &app.config, &app.settings().models).map_err(desktop_error)
+        })
+        .await?;
+    }
     if old.models != s.models && crate::claude::connected(&app.dir, &app.config) {
         let app = app.clone();
         blocking(move || {
@@ -473,40 +492,119 @@ fn claude_error(e: std::io::Error) -> HttpError {
     )
 }
 
-async fn kiro(State(app): Shared) -> Result<Response> {
-    let app2 = app.clone();
-    ok(blocking(move || Ok(app2.kiro.status(app2.settings().kiro_auth))).await?)
+fn desktop_error(e: std::io::Error) -> HttpError {
+    err(500, "claude_desktop", e.to_string())
 }
-/// `{"apiKey": "..."}`; an empty key removes the saved one.
+
+async fn desktop(State(app): Shared) -> Result<Response> {
+    let status = blocking(move || {
+        let places = crate::desktop::Places::on_this_machine().map_err(desktop_error)?;
+        Ok(crate::desktop::status(&places, &app.dir))
+    });
+    ok(status.await?)
+}
+/// `{"on": true | false}`. The app reads its configuration when it starts.
+async fn use_desktop(State(app): Shared, request: Request) -> Result<Response> {
+    let v = body(request).await?;
+    let on = v.get("on").and_then(Value::as_bool);
+    let on = on.ok_or_else(|| err(400, "invalid_request", "Cần on là true hoặc false."))?;
+    let app2 = app.clone();
+    blocking(move || {
+        if on {
+            crate::lifecycle::connect_desktop(&app2.dir, &app2.config, &app2.settings().models)
+        } else {
+            crate::desktop::disconnect(&app2.dir).map(drop)
+        }
+        .map_err(desktop_error)
+    })
+    .await?;
+    desktop(State(app)).await
+}
+
+async fn kiro(State(app): Shared) -> Result<Response> {
+    let accounts = app.accounts().0;
+    let list: Vec<AccountStatus> = blocking(move || Ok(accounts.iter().map(|a| app.kiro.status(a)).collect())).await?;
+    let mut on = list.iter().filter(|a| !a.account.off).peekable();
+    // One account that can be used is enough.
+    let problem = match on.peek() {
+        None => Some("Chưa có tài khoản Kiro nào được bật.".to_owned()),
+        Some(first) => {
+            let first = first.problem.clone();
+            first.filter(|_| on.all(|a| a.problem.is_some()))
+        }
+    };
+    ok(json!({ "accounts": list, "problem": problem }))
+}
+/// `{"apiKey": "..."}`: the key of the first API key account, made when there is none. An
+/// empty key removes the saved one.
 async fn save_kiro(State(app): Shared, request: Request) -> Result<Response> {
     let v = body(request).await?;
     let key = get_str(&v, "apiKey")
         .ok_or_else(|| err(400, "invalid_request", "Thiếu apiKey."))?
         .to_owned();
     let app2 = app.clone();
-    blocking(move || app2.kiro.set_api_key(&key)).await?;
+    blocking(move || {
+        let secrets = app2.secrets.as_ref();
+        app2.change_accounts(|c| match c.0.iter().find(|a| a.kind == SignIn::ApiKey) {
+            Some(a) => save_key(a, &key, secrets),
+            None if key.trim().is_empty() => Ok(()),
+            None => c.save(Account::default(), Some(&key), secrets).map(drop),
+        })
+    })
+    .await?;
     kiro(State(app)).await
 }
-/// Plan and credits; also the sign-in test, because it costs nothing.
-async fn usage(State(app): Shared) -> Result<Response> {
+/// `{"entry": Account, "apiKey": null | "" | "…"}`; no id adds one at the end.
+async fn save_account(State(app): Shared, request: Request) -> Result<Response> {
+    let v = body(request).await?;
+    let a: Account = entry(&v)?;
+    let key = get_str(&v, "apiKey").map(str::to_owned);
+    let id = blocking(move || app.change_accounts(|c| c.save(a, key.as_deref(), app.secrets.as_ref()))).await?;
+    ok(json!({ "id": id }))
+}
+async fn delete_account(State(app): Shared, Path(id): Path<String>) -> Result<Response> {
+    blocking(move || app.change_accounts(|c| c.delete(&id, app.secrets.as_ref()))).await?;
+    ok(json!({ "ok": true }))
+}
+/// `{"ids": [...]}`: every account, first choice first.
+async fn order_accounts(State(app): Shared, request: Request) -> Result<Response> {
+    let v = body(request).await?;
+    let ids: Vec<String> = list(&v, "ids")
+        .iter()
+        .filter_map(|i| i.as_str().map(str::to_owned))
+        .collect();
+    app.change_accounts(|c| c.reorder(&ids))?;
+    ok(json!({ "ok": true }))
+}
+/// Plan and credits of an account (`?account=<id>`, else the one the next request uses);
+/// also the sign-in test, because it costs nothing.
+async fn usage(State(app): Shared, Query(q): Params) -> Result<Response> {
     let route = app.connections().route()?;
     // A gateway has its own account; Kiro itself is then asked directly.
     let proxy = route.proxy.filter(|_| route.mode == Mode::Proxy);
-    ok(usage_over(&app, proxy.as_ref()).await?)
+    let (usage, account) = usage_over(&app, proxy.as_ref(), q.get("account").map(String::as_str)).await?;
+    let mut v = serde_json::to_value(usage).map_err(internal)?;
+    v["account"] = json!(account);
+    ok(v)
 }
-async fn usage_over(app: &App, proxy: Option<&ProxyEntry>) -> Result<crate::kiro::Usage> {
+async fn usage_over(
+    app: &App,
+    proxy: Option<&ProxyEntry>,
+    account: Option<&str>,
+) -> Result<(crate::kiro::Usage, String)> {
     let s = app.settings();
     let client = app.client(proxy)?;
-    app.kiro
-        .usage(
-            s.kiro_auth,
-            &Link {
-                client: &client,
-                proxy,
-                settings: &s,
-            },
-        )
-        .await
+    let accounts = app.accounts();
+    let account = match account {
+        Some(id) => accounts.get(id)?,
+        None => app.kiro.order(&accounts.0)?[0],
+    };
+    let link = Link {
+        client: &client,
+        proxy,
+        settings: &s,
+    };
+    Ok((app.kiro.usage(account, &link).await?, account.name.clone()))
 }
 
 async fn connections(State(app): Shared) -> Result<Response> {
@@ -626,7 +724,7 @@ async fn test_connection(State(app): Shared, request: Request) -> Result<Respons
     let clock = Instant::now();
     let result = async {
         match t.kind {
-            Mode::Local => usage_over(&app, None).await.map(|u| plan(&u)),
+            Mode::Local => usage_over(&app, None, None).await.map(|(u, _)| plan(&u)),
             Mode::Proxy => {
                 c.proxy = t.id.clone();
                 test_proxy(&app, &c.route_for(Mode::Proxy)?).await

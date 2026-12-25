@@ -7,6 +7,7 @@ use std::sync::Mutex;
 
 pub const KIRO_KEY: &str = "kiro/api-key";
 pub const KIRO_IDE_TOKEN: &str = "kiro/ide-token";
+pub const KIRO_CLI_TOKEN: &str = "kiro/cli-token";
 
 pub trait Secrets: Send + Sync {
     fn get(&self, name: &str) -> Result<Option<String>>;

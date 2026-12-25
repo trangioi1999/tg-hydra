@@ -183,13 +183,14 @@ pub fn step(s: &Value) -> (&str, String) {
 /// What to do about an error, when there is something to do.
 pub fn hint(code: &str) -> Option<&'static str> {
     Some(match code {
-        "credentials_missing" => "Mở Cài đặt, mục Đăng nhập Kiro, để dán API key.",
+        "credentials_missing" => "Mở Cài đặt, mục Tài khoản Kiro, để thêm hoặc dán API key.",
         "proxy_auth" => "Mở Kết nối, sửa tài khoản hoặc mật khẩu của proxy rồi bấm Kiểm tra.",
         "proxy_unreachable" | "proxy_refused" => "Kiểm tra địa chỉ, cổng của proxy trong Kết nối.",
         "gateway_unreachable" => "Kiểm tra địa chỉ gateway trong Kết nối.",
         "gateway_token" => "Sửa token của gateway trong Kết nối.",
         "client_disconnect" => "Claude Code tự ngắt, thường do bạn bấm Esc.",
         "interrupted" => "Server dừng khi yêu cầu đang chạy.",
+        "kiro_http_402" => "Đợi kỳ credit mới, hoặc thêm tài khoản khác trong Cài đặt.",
         "upstream_http_429" => "Kiro đang giới hạn. Đợi một lúc rồi thử lại.",
         _ => return None,
     })

@@ -1,6 +1,6 @@
 # TG Hydra
 
-Dùng Claude Code với tài khoản Kiro qua một server chạy ngay trên máy bạn. Gõ `claude` là server tự bật, không cần Cloudflare. Toàn bộ viết bằng Rust, kể cả app desktop.
+Dùng Claude Code và Claude Desktop với tài khoản Kiro qua một server chạy ngay trên máy bạn. Gõ `claude` là server tự bật, không cần Docker hay Cloudflare. Toàn bộ viết bằng Rust, kể cả app desktop.
 
 ![Tổng quan](docs/screenshots/tong-quan.png)
 
@@ -13,14 +13,16 @@ Dùng Claude Code với tài khoản Kiro qua một server chạy ngay trên má
   - **Gateway**: chuyển cho một gateway tương thích Anthropic (tg-gateway, LiteLLM...).
   - **Không đi**: Claude chạy như khi chưa cài. Áp dụng cho phiên mới.
 - **Log trực tiếp** cho cả ba đường: model, trạng thái, thời gian, token, credit, từng bước và câu trả lời đang chạy. Proxy hỏng thì báo lỗi, không lén đi thẳng.
-- **Đăng nhập Kiro** bằng API key (mặc định) hoặc bằng đăng nhập có sẵn của Kiro IDE.
+- **Nhiều tài khoản Kiro**: API key, đăng nhập có sẵn của Kiro IDE hoặc của Kiro CLI (`kiro-cli`). Dùng tài khoản trên cùng; hết credit hoặc lỗi đăng nhập thì chuyển sang tài khoản kế tiếp. Bị giới hạn tốc độ (429) thì không chuyển.
+- **Ảnh trong hội thoại**: ảnh bạn dán và ảnh do tool trả về đều tới được Kiro.
+- **Claude Desktop**: nối và gỡ bằng một nút trong **Kết nối**.
 - **Tiết kiệm credit**: bỏ kết quả tool cũ, tóm tắt hội thoại dài, nhớ câu trả lời giống hệt.
 
 ## Cài
 
 1. Tải bản cho máy của bạn ở mục [Releases](https://github.com/trangioi1999/tg-hydra/releases), hoặc trong lần chạy mới nhất ở [Actions](https://github.com/trangioi1999/tg-hydra/actions).
 2. Giải nén. Hai tệp `tg-hydra` và `tg-hydra-app` phải nằm cùng chỗ. macOS: kéo **TG Hydra.app** vào Applications.
-3. Mở app, vào **Cài đặt**, dán API key của Kiro, bấm **Kiểm tra đăng nhập** (không tốn credit).
+3. Mở app, vào **Cài đặt**, bấm **Dán key** để nhập API key của Kiro, hoặc **Thêm tài khoản** để dùng đăng nhập của Kiro IDE hay Kiro CLI. App tự kiểm tra, không tốn credit.
 4. Vào **Kết nối**, chọn **Local**, đồng ý sửa `settings.json` của Claude Code.
 5. Mở phiên `claude` mới.
 
@@ -30,6 +32,15 @@ App chưa ký bằng tài khoản nhà phát triển nên hệ điều hành s�
 - Windows: **Thông tin thêm** → **Vẫn chạy**.
 
 Linux cần `libxkbcommon-x11` (Ubuntu: `sudo apt install libxkbcommon-x11-0`) và một dịch vụ Secret Service như GNOME Keyring để giữ key.
+
+### Claude Desktop
+
+Mở Claude Desktop một lần, rồi trong TG Hydra vào **Kết nối** → **Claude Desktop** → **Nối** (hoặc chạy `tg-hydra desktop on`). Thoát hẳn Claude Desktop, cả biểu tượng ở khay, rồi mở lại.
+
+- App chuyển sang chế độ dùng server riêng (third-party inference), không dùng tài khoản Claude của bạn cho tới khi bấm **Gỡ**.
+- tg-hydra không cài chứng chỉ và không sửa tệp `hosts`: app gọi `http://127.0.0.1`.
+- App chỉ nhận model Claude, nên các model khác trong danh sách không hiện ở đó.
+- Máy do công ty quản lý cấu hình Claude Desktop thì cấu hình của công ty được ưu tiên.
 
 ### Tự build
 
@@ -50,19 +61,24 @@ cargo build --release
 | `tg-hydra setup` | Nối Claude Code, `--port` để đổi cổng (mặc định 8787) |
 | `tg-hydra key set` | Nhập API key, không hiện ra màn hình |
 | `tg-hydra key test` | Xem gói và credit. Thêm `--chat` để hỏi thử một câu (tốn ít credit) |
+| `tg-hydra account` | Xem các tài khoản Kiro |
+| `tg-hydra account add key` | Thêm API key. Thay `key` bằng `ide` hoặc `cli` để dùng đăng nhập có sẵn |
+| `tg-hydra account first "Tên"` | Dùng tài khoản này trước. Còn có `on`, `off`, `remove` |
+| `tg-hydra desktop on` | Nối Claude Desktop. `off` để gỡ |
 | `tg-hydra status` | Server, đường đi, đăng nhập |
 | `tg-hydra logs -f` | Log chạy liên tục. Lọc bằng `--mode proxy`, `--errors` |
 | `tg-hydra mode` | Xem đường đi. Đổi: `tg-hydra mode proxy "Văn phòng"` |
 | `tg-hydra open` | Mở app |
 | `tg-hydra stop` | Dừng server |
-| `tg-hydra uninstall` | Trả `settings.json` về như cũ |
+| `tg-hydra uninstall` | Trả `settings.json` và Claude Desktop về như cũ |
 
 ## Dữ liệu và bảo mật
 
 - Server chỉ nghe ở `127.0.0.1`, đòi khoá riêng của máy và từ chối mọi yêu cầu đến từ trang web.
 - API key, token gateway và mật khẩu proxy nằm trong Keychain (macOS), Credential Manager (Windows) hoặc Secret Service (Linux). Không ghi vào log.
 - Lịch sử nằm trong `~/.tg-hydra`. Nội dung prompt **không** được lưu, trừ khi bạn bật trong Cài đặt.
-- Đăng nhập Kiro IDE chỉ được đọc, không ghi. Khi token hết hạn, tg-hydra tự làm mới bản của mình, việc này có thể khiến Kiro IDE phải đăng nhập lại. Đừng dùng chung một đăng nhập Kiro IDE cho cả tg-hydra và tg-gateway trên Cloudflare.
+- Đăng nhập của Kiro IDE và Kiro CLI chỉ được đọc, không ghi. Khi token hết hạn, tg-hydra tự làm mới bản của mình, việc này có thể khiến chương trình đó phải đăng nhập lại. Đừng dùng chung một đăng nhập Kiro IDE cho cả tg-hydra và tg-gateway trên Cloudflare.
+- Cấu hình ghi vào Claude Desktop không chứa khoá: app chạy `tg-hydra desktop-key` để lấy.
 - Proxy của hệ điều hành cấu hình bằng tệp PAC không được đọc. Hãy thêm proxy bằng tay.
 
 ## Phát triển
@@ -71,6 +87,6 @@ cargo build --release
 cargo test
 ```
 
-Test dùng Kiro, proxy và gateway giả trong thư mục tạm, không đụng tới `~/.claude`, Kiro hay Keychain thật. Xem [docs/plan.md](docs/plan.md).
+Test dùng Kiro, proxy và gateway giả trong thư mục tạm, không đụng tới `~/.claude`, Claude Desktop, Kiro hay Keychain thật. Xem [docs/plan.md](docs/plan.md).
 
 Giấy phép AGPL-3.0-or-later. Dự án độc lập, không thuộc AWS, Kiro hay Anthropic.
