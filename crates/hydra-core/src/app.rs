@@ -96,6 +96,8 @@ impl App {
         self.db.set_kv("connections", &next.to_json())?;
         *current = next;
         lock(&self.clients).clear();
+        drop(current);
+        self.connections_changed();
         Ok(out)
     }
     pub fn accounts(&self) -> Accounts {
@@ -134,7 +136,7 @@ impl App {
             return Err(err(
                 429,
                 "rate_limit",
-                format!("Quá {max} yêu cầu mỗi phút. Thử lại sau, hoặc tăng giới hạn trong Cài đặt."),
+                format!("Over {max} requests per minute. Wait, or raise the limit in Settings."),
             ));
         }
         Ok(())
@@ -146,6 +148,11 @@ impl App {
         {
             let _ = self.events.send(log_row(row));
         }
+    }
+
+    /// Tells everyone following the log to read the connections again.
+    pub fn connections_changed(&self) {
+        let _ = self.events.send(json!({ "type": "connections" }));
     }
 
     pub fn touch(&self) {

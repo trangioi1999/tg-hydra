@@ -54,7 +54,7 @@ pub(crate) fn read(path: &Path) -> io::Result<Option<String>> {
     match std::fs::read_to_string(path) {
         Ok(t) => Ok(Some(t)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(io::Error::other(format!("Không đọc được {}: {e}", path.display()))),
+        Err(e) => Err(io::Error::other(format!("Can't read {}: {e}", path.display()))),
     }
 }
 pub(crate) fn parse(path: &Path, text: Option<&str>) -> io::Result<Map<String, Value>> {
@@ -65,7 +65,7 @@ pub(crate) fn parse(path: &Path, text: Option<&str>) -> io::Result<Map<String, V
     match serde_json::from_str(text) {
         Ok(Value::Object(map)) => Ok(map),
         _ => Err(io::Error::other(format!(
-            "{} không phải JSON hợp lệ. Sửa tệp rồi thử lại; tg-hydra chưa thay đổi gì.",
+            "{} is not valid JSON. Fix the file and try again; nothing was changed.",
             path.display()
         ))),
     }
@@ -198,7 +198,7 @@ pub fn connect(path: &Path, dir: &Path, config: &Config, models: &[String], comm
     }
     if !map.get("env").is_none_or(Value::is_object) || !map.get("hooks").is_none_or(Value::is_object) {
         return Err(io::Error::other(format!(
-            "Mục env hoặc hooks trong {} có dạng lạ.",
+            "Unexpected env or hooks format in {}.",
             path.display()
         )));
     }

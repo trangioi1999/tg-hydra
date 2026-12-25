@@ -1,10 +1,11 @@
-//! The Kiro accounts on the settings page, first choice first.
+//! Dedicated Kiro accounts page (Mission Control), first choice first.
 use crate::api::Api;
 use crate::app::{Ask, Hydra};
 use crate::format::{short_clock, text};
 use crate::theme::{medium, palette, regular, semibold};
 use crate::widgets::{
-    Icon, Look, button, card, dialog, heading, icon_button, input, muted, notice, segments, status, switch,
+    Icon, Look, button, card, centered, dialog, icon_button, input, kiro_logo, muted, notice, pill, scroll, segments,
+    status, switch, title,
 };
 use eframe::egui::{self, Align, Layout, RichText, Ui};
 use serde_json::{Value, json};
@@ -49,23 +50,23 @@ enum State {
 /// How an account is doing, and why.
 fn state(a: &Value) -> (State, String) {
     if a["off"] == true {
-        (State::Off, "Đang tắt".into())
+        (State::Off, "Off".into())
     } else if let Some(problem) = a["problem"].as_str() {
         (State::Bad, problem.into())
     } else if let Some(until) = a["restingUntil"].as_i64() {
         let why = text(a, "restReason");
-        (State::Resting, format!("Tạm nghỉ tới {}. {why}", short_clock(until)))
+        (State::Resting, format!("Resting until {}. {why}", short_clock(until)))
     } else {
-        (State::Ready, "Sẵn sàng".into())
+        (State::Ready, "Ready".into())
     }
 }
 fn kind(a: &Value) -> String {
     match (text(a, "kind"), text(a, "keySource")) {
-        ("ide", _) => "Đăng nhập của Kiro IDE trên máy này".into(),
-        ("cli", _) => "Đăng nhập của Kiro CLI trên máy này".into(),
-        (_, "env") => format!("API key {} từ biến KIRO_API_KEY", text(a, "keyHint")),
+        ("ide", _) => "Kiro IDE sign-in on this computer".into(),
+        ("cli", _) => "Kiro CLI sign-in on this computer".into(),
+        (_, "env") => format!("API key {} from KIRO_API_KEY", text(a, "keyHint")),
         (_, "") => "API key".into(),
-        _ => format!("API key {} trong Keychain của máy", text(a, "keyHint")),
+        _ => format!("API key {} in the system keychain", text(a, "keyHint")),
     }
 }
 
@@ -83,32 +84,41 @@ impl Hydra {
         });
     }
 
-    pub fn accounts(&mut self, ui: &mut Ui, api: &Api) {
+    pub fn page_accounts(&mut self, ui: &mut Ui, api: &Api) {
+        let mut open_add = false;
+        title(
+            ui,
+            "Accounts",
+            "Used from top to bottom. The next one takes over when credits run out or sign-in fails.",
+            |ui| {
+                open_add = icon_button(ui, Some(Icon::Plus), "Add account", Look::Primary).clicked();
+            },
+        );
+        if open_add {
+            self.settings.form = Some(Form::new(&Value::Null));
+        }
         let kiro = self.settings.kiro.show(api, "/api/kiro");
         let list = kiro
             .as_ref()
             .and_then(|k| k["accounts"].as_array().cloned())
             .unwrap_or_default();
-        card(ui, |ui| {
-            ui.horizontal(|ui| {
-                heading(ui, "Tài khoản Kiro");
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if icon_button(ui, Some(Icon::Plus), "Thêm tài khoản", Look::Normal).clicked() {
-                        self.settings.form = Some(Form::new(&Value::Null));
-                    }
-                });
+        if let Some(e) = &self.settings.kiro.error {
+            notice(ui, e, true);
+        }
+        scroll().show(ui, |ui| {
+            centered(ui, 1080.0, |ui| {
+                if list.is_empty() && self.settings.kiro.error.is_none() {
+                    card(ui, |ui| {
+                        muted(ui, "No accounts yet. Add an API key or a Kiro IDE / CLI sign-in.");
+                    });
+                }
+                for (i, a) in list.iter().enumerate() {
+                    card(ui, |ui| {
+                        self.account_row(ui, &list, i, a);
+                    });
+                    ui.add_space(10.0);
+                }
             });
-            muted(
-                ui,
-                "Dùng tài khoản trên cùng. Hết credit hoặc lỗi đăng nhập thì chuyển sang tài khoản kế tiếp.",
-            );
-            if let Some(e) = &self.settings.kiro.error {
-                notice(ui, e, true);
-            }
-            for (i, a) in list.iter().enumerate() {
-                ui.separator();
-                self.account_row(ui, &list, i, a);
-            }
         });
         let ctx = ui.ctx().clone();
         self.account_form(&ctx);
@@ -122,8 +132,16 @@ impl Hydra {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.set_width((ui.available_width() - 390.0).max(200.0));
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.add(egui::Label::new(RichText::new(&name).font(medium(13.5))).truncate());
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.horizontal(|ui| {
+                    kiro_logo(ui, 22.0);
+                    if place == 0 {
+                        pill(ui, "First", p.gold_soft, p.gold);
+                    } else {
+                        pill(ui, &format!("#{}", place + 1), p.fill, p.muted);
+                    }
+                    ui.add(egui::Label::new(RichText::new(&name).font(semibold(14.0))).truncate());
+                });
                 ui.add(egui::Label::new(RichText::new(kind(a)).font(regular(12.0)).color(p.muted)).truncate());
                 let color = match state {
                     State::Off => p.faint,
@@ -139,17 +157,17 @@ impl Hydra {
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let mut on = a["off"] != true;
-                if switch(ui, &mut on, &format!("Dùng {name}")).changed() {
+                if switch(ui, &mut on, &format!("Use {name}")).changed() {
                     let mut entry = a.clone();
                     entry["off"] = json!(!on);
                     self.change_accounts("POST", "/api/kiro/accounts", Some(json!({ "entry": entry })));
                 }
-                if button(ui, "Xoá", Look::Danger).clicked() {
+                if button(ui, "Delete", Look::Danger).clicked() {
                     self.ask_delete_account(a);
                 }
                 if button(
                     ui,
-                    if no_key { "Dán key" } else { "Sửa" },
+                    if no_key { "Add key" } else { "Edit" },
                     if no_key { Look::Primary } else { Look::Normal },
                 )
                 .clicked()
@@ -157,15 +175,15 @@ impl Hydra {
                     self.settings.form = Some(Form::new(a));
                 }
                 if state != State::Bad
-                    && button(ui, "Kiểm tra", Look::Normal)
-                        .on_hover_text("Xem gói và credit, không tốn credit")
+                    && button(ui, "Test", Look::Normal)
+                        .on_hover_text("Uses no credits")
                         .clicked()
                 {
                     self.test_account(&id);
                 }
                 if place > 0
-                    && button(ui, "Lên đầu", Look::Normal)
-                        .on_hover_text("Dùng tài khoản này trước")
+                    && button(ui, "Move to top", Look::Normal)
+                        .on_hover_text("Use this account first")
                         .clicked()
                 {
                     let rest = list.iter().map(|o| text(o, "id")).filter(|o| *o != id);
@@ -181,8 +199,8 @@ impl Hydra {
             app.accounts_changed();
             match r {
                 Ok(v) => {
-                    let plan = v["plan"].as_str().unwrap_or("không rõ");
-                    app.say(format!("Kiro nhận {}. Gói {plan}.", text(&v, "account")), false);
+                    let plan = v["plan"].as_str().unwrap_or("unknown");
+                    app.say(format!("{} works. Plan: {plan}.", text(&v, "account")), false);
                 }
                 Err(e) => app.say(e, true),
             }
@@ -192,13 +210,13 @@ impl Hydra {
     fn ask_delete_account(&mut self, a: &Value) {
         let path = format!("/api/kiro/accounts/{}", text(a, "id"));
         self.ask = Some(Ask {
-            title: format!("Xoá {}?", text(a, "name")),
+            title: format!("Delete {}?", text(a, "name")),
             text: if a["kind"] == "apiKey" {
-                "API key đã lưu của tài khoản này cũng bị xoá khỏi máy.".into()
+                "Its saved API key is deleted too.".into()
             } else {
-                "Chỉ bỏ khỏi danh sách. Đăng nhập của chương trình Kiro vẫn giữ nguyên.".into()
+                "Only removes it from this list. You stay signed in to Kiro.".into()
             },
-            yes: "Xoá",
+            yes: "Delete",
             danger: true,
             then: Box::new(move |app| app.change_accounts("DELETE", &path, None)),
         });
@@ -208,11 +226,7 @@ impl Hydra {
         let Some(mut f) = self.settings.form.take() else { return };
         let (mut save, mut close) = (false, false);
         let modal = dialog(ctx, "account", 440.0, |ui| {
-            let head = if f.is_new() {
-                "Thêm tài khoản Kiro"
-            } else {
-                "Sửa tài khoản Kiro"
-            };
+            let head = if f.is_new() { "Add account" } else { "Edit account" };
             ui.label(RichText::new(head).font(semibold(16.0)));
             ui.add_space(6.0);
             if f.is_new() {
@@ -223,17 +237,14 @@ impl Hydra {
                 );
                 ui.add_space(6.0);
             }
-            ui.label(RichText::new("Tên").font(medium(12.5)));
-            input(ui, &mut f.name, "Để phân biệt, ví dụ: Cá nhân", 440.0, false);
+            ui.label(RichText::new("Name").font(medium(12.5)));
+            input(ui, &mut f.name, "e.g. Personal", 440.0, false);
             ui.add_space(4.0);
             match f.kind {
-                "ide" => drop(muted(
-                    ui,
-                    "Dùng đăng nhập có sẵn của Kiro IDE trên máy này. tg-hydra chỉ đọc.",
-                )),
+                "ide" => drop(muted(ui, "Uses your Kiro IDE sign-in, read-only.")),
                 "cli" => drop(muted(
                     ui,
-                    "Dùng đăng nhập có sẵn của Kiro CLI trên máy này. tg-hydra chỉ đọc. Chưa đăng nhập thì chạy: kiro-cli login",
+                    "Uses your Kiro CLI sign-in, read-only. Not signed in? Run: kiro-cli login",
                 )),
                 _ => {
                     let saved = text(&f.entry, "keySource") == "keychain";
@@ -242,14 +253,14 @@ impl Hydra {
                         ui,
                         &mut f.key,
                         if saved {
-                            "Đã lưu. Gõ để thay"
+                            "Saved. Type to replace"
                         } else {
-                            "Lưu trong Keychain của máy"
+                            "Stored in the system keychain"
                         },
                         440.0,
                         true,
                     );
-                    muted(ui, "Tạo key trong trang tài khoản Kiro.");
+                    muted(ui, "Create a key on your Kiro account page.");
                 }
             }
             if let Some(e) = &f.error {
@@ -259,17 +270,8 @@ impl Hydra {
             ui.add_space(12.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_enabled_ui(!f.saving, |ui| {
-                    save = button(
-                        ui,
-                        if f.saving {
-                            "Đang lưu…"
-                        } else {
-                            "Lưu và kiểm tra"
-                        },
-                        Look::Primary,
-                    )
-                    .clicked();
-                    close = button(ui, "Huỷ", Look::Normal).clicked();
+                    save = button(ui, if f.saving { "Saving…" } else { "Save and test" }, Look::Primary).clicked();
+                    close = button(ui, "Cancel", Look::Normal).clicked();
                 });
             });
         });
@@ -301,22 +303,19 @@ mod tests {
     fn an_account_says_why_it_is_not_used() {
         let s = |v: Value| state(&v);
         assert_eq!(s(json!({ "off": true, "problem": "x" })).0, State::Off);
-        assert_eq!(
-            s(json!({ "problem": "Chưa có key" })),
-            (State::Bad, "Chưa có key".into())
-        );
-        let resting = s(json!({ "restingUntil": 1, "restReason": "Hết credit." }));
-        assert!(resting.0 == State::Resting && resting.1.ends_with("Hết credit."));
+        assert_eq!(s(json!({ "problem": "No key" })), (State::Bad, "No key".into()));
+        let resting = s(json!({ "restingUntil": 1, "restReason": "Out of credits." }));
+        assert!(resting.0 == State::Resting && resting.1.ends_with("Out of credits."));
         assert_eq!(s(json!({ "off": false, "problem": null })).0, State::Ready);
     }
 
     #[test]
     fn saving_without_typing_a_key_keeps_the_saved_one() {
-        let mut f = Form::new(&json!({ "id": "a", "kind": "apiKey", "name": "Nhà", "off": true }));
+        let mut f = Form::new(&json!({ "id": "a", "kind": "apiKey", "name": "Home", "off": true }));
         assert_eq!(f.body()["apiKey"], Value::Null);
         assert_eq!(
             f.body()["entry"],
-            json!({ "id": "a", "name": "Nhà", "kind": "apiKey", "off": true })
+            json!({ "id": "a", "name": "Home", "kind": "apiKey", "off": true })
         );
         f.key = " k ".into();
         assert_eq!(f.body()["apiKey"], "k");

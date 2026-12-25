@@ -13,6 +13,8 @@ use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIc
 pub enum Command {
     Show,
     Quit,
+    /// Ends the app and the server.
+    StopAll,
     Mode(&'static str),
 }
 enum Event {
@@ -26,6 +28,7 @@ pub struct Tray {
     state: MenuItem,
     show: MenuItem,
     quit: MenuItem,
+    stop: MenuItem,
     modes: [(&'static str, CheckMenuItem); 4],
     shown: RefCell<String>,
 }
@@ -33,14 +36,15 @@ pub struct Tray {
 impl Tray {
     /// None when the desktop offers no place for it; closing the window then ends the app.
     pub fn new(ctx: &egui::Context) -> Option<Tray> {
-        let state = MenuItem::new("Đang bật server…", false, None);
-        let show = MenuItem::new("Mở TG Hydra", true, None);
-        let quit = MenuItem::new("Thoát", true, None);
+        let state = MenuItem::new("Starting…", false, None);
+        let show = MenuItem::new("Open TG Hydra", true, None);
+        let quit = MenuItem::new("Quit app, keep server", true, None);
+        let stop = MenuItem::new("Quit and stop server", true, None);
         let modes = [
             ("local", "Local"),
             ("proxy", "Proxy"),
             ("gateway", "Gateway"),
-            ("off", "Không đi qua tg-hydra"),
+            ("off", crate::app::OFF),
         ]
         .map(|(mode, label)| (mode, CheckMenuItem::new(label, true, false, None)));
         let menu = Menu::new();
@@ -49,7 +53,7 @@ impl Tray {
         for (_, item) in &modes {
             menu.append(item).ok()?;
         }
-        menu.append_items(&[&line(), &show, &quit]).ok()?;
+        menu.append_items(&[&line(), &show, &line(), &quit, &stop]).ok()?;
         let image = eframe::icon_data::from_png_bytes(include_bytes!("../assets/tray.png")).ok()?;
         let icon = TrayIconBuilder::new()
             .with_icon(tray_icon::Icon::from_rgba(image.rgba, image.width, image.height).ok()?)
@@ -85,6 +89,7 @@ impl Tray {
             state,
             show,
             quit,
+            stop,
             modes,
             shown: RefCell::default(),
         })
@@ -95,6 +100,7 @@ impl Tray {
             Event::Click => Some(Command::Show),
             Event::Menu(id) if id == *self.show.id() => Some(Command::Show),
             Event::Menu(id) if id == *self.quit.id() => Some(Command::Quit),
+            Event::Menu(id) if id == *self.stop.id() => Some(Command::StopAll),
             Event::Menu(id) => self
                 .modes
                 .iter()
@@ -105,13 +111,14 @@ impl Tray {
     }
 
     /// Shows the present state; called every frame, so it only touches the menu on a change.
-    pub fn sync(&self, up: bool, connections: Option<&Value>) {
+    pub fn sync(&self, up: bool, asleep: bool, connections: Option<&Value>) {
         let connected = connections.is_some_and(|c| c["connected"] == true);
         let label = match connections {
-            _ if !up => "Server đang tắt".to_owned(),
+            _ if asleep => "Server idle, starts when needed".to_owned(),
+            _ if !up => "Server is off".to_owned(),
             Some(c) if connected => mode_label(c),
-            Some(_) => "Claude không đi qua đây".into(),
-            None => "Đang bật server…".into(),
+            Some(_) => "Off, Claude uses Anthropic".into(),
+            None => "Starting…".into(),
         };
         let mode = connections.map_or("", |c| if connected { text(c, "mode") } else { "off" });
         let has = |list: &str| connections.is_some_and(|c| c[list].as_array().is_some_and(|l| !l.is_empty()));

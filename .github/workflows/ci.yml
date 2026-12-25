@@ -61,7 +61,7 @@ jobs:
           sleep 12
           kill -0 $app || { echo "::error::the app ended by itself"; exit 1; }
           target/release/tg-hydra status | tee status.txt
-          grep -q "đang chạy" status.txt
+          grep -q "running" status.txt
           if [ "$RUNNER_OS" = macOS ]; then
             screencapture -x shot.png && sips -Z 1100 shot.png > /dev/null
           else

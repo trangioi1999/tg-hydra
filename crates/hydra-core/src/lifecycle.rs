@@ -69,13 +69,14 @@ fn exchange(
 }
 
 /// Follows `/api/logs`: the last `tail` rows, a `ready` mark, then every change. Ends when
-/// `each` returns false or the server goes away.
-pub fn follow(config: &Config, tail: u16, mut each: impl FnMut(Value) -> bool) -> io::Result<()> {
+/// `each` returns false or the server goes away. A `passive` one does not keep an idle server up.
+pub fn follow(config: &Config, tail: u16, passive: bool, mut each: impl FnMut(Value) -> bool) -> io::Result<()> {
     let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, config.port))?;
     // HTTP/1.0: the answer is plain lines until the connection closes.
+    let passive = if passive { "&passive=1" } else { "" };
     write!(
         s,
-        "GET /api/logs?tail={tail} HTTP/1.0\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\n\r\n",
+        "GET /api/logs?tail={tail}{passive} HTTP/1.0\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\n\r\n",
         config.port, config.key
     )?;
     for line in io::BufReader::new(s).lines() {
@@ -122,7 +123,7 @@ fn version(v: &str) -> Vec<u32> {
 
 fn busy_port(port: u16) -> io::Error {
     io::Error::other(format!(
-        "Cổng {port} đang được chương trình khác dùng nên tg-hydra không bật được. Đóng chương trình đó, hoặc đổi cổng: tg-hydra setup --port <cổng khác>"
+        "Port {port} is used by another program. Close it, or change port: tg-hydra setup --port <port>"
     ))
 }
 
@@ -164,10 +165,10 @@ pub fn ensure(dir: &Path, exe: &Path) -> io::Result<Config> {
         .lines()
         .rev()
         .find(|l| !l.trim().is_empty())
-        .unwrap_or("không có thông tin")
+        .unwrap_or("no details")
         .to_owned();
     Err(io::Error::other(format!(
-        "tg-hydra không bật được: {last} (xem {})",
+        "tg-hydra couldn't start: {last} (see {})",
         log.display()
     )))
 }
@@ -205,7 +206,7 @@ fn spawn(dir: &Path, exe: &Path) -> io::Result<Child> {
     }
     command
         .spawn()
-        .map_err(|e| io::Error::other(format!("Không chạy được {}: {e}", exe.display())))
+        .map_err(|e| io::Error::other(format!("Can't run {}: {e}", exe.display())))
 }
 
 /// A new process on Windows receives every handle marked as inheritable, among them the pipes
@@ -242,7 +243,7 @@ pub fn stop(config: &Config, if_idle: bool) -> io::Result<bool> {
     }
     if status != 200 {
         return Err(io::Error::other(format!(
-            "Server trả lỗi HTTP {status} khi được yêu cầu dừng."
+            "The server returned HTTP {status} when asked to stop."
         )));
     }
     let clock = Instant::now();
@@ -252,7 +253,7 @@ pub fn stop(config: &Config, if_idle: bool) -> io::Result<bool> {
         }
         std::thread::sleep(Duration::from_millis(30));
     }
-    Err(io::Error::other("Server chưa dừng sau 8 giây."))
+    Err(io::Error::other("The server didn't stop within 8 seconds."))
 }
 
 /// Where the program Claude Code's hook runs is kept: a stable place, whatever happens to

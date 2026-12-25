@@ -48,9 +48,9 @@ impl SignIn {
     }
     fn again(self) -> &'static str {
         match self {
-            SignIn::ApiKey => "Kiểm tra key và gói Kiro của bạn.",
-            SignIn::Ide => "Mở Kiro và đăng nhập lại.",
-            SignIn::Cli => "Đăng nhập lại bằng lệnh: kiro-cli login",
+            SignIn::ApiKey => "Check your Kiro key and plan.",
+            SignIn::Ide => "Open Kiro and sign in again.",
+            SignIn::Cli => "Sign in again: kiro-cli login",
         }
     }
 }
@@ -161,7 +161,7 @@ fn read_ide_token(path: &Path) -> Result<LoginToken> {
     let read = |p: &Path| -> Option<Value> { serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok() };
     if !path.is_file() {
         return Err(missing(
-            "Chưa thấy đăng nhập Kiro IDE trên máy này. Mở Kiro và đăng nhập, hoặc dùng API key.",
+            "No Kiro IDE sign-in found. Sign in to Kiro, or use an API key.",
         ));
     }
     // Kiro may be rewriting the file right now: look twice.
@@ -170,10 +170,10 @@ fn read_ide_token(path: &Path) -> Result<LoginToken> {
             std::thread::sleep(Duration::from_millis(100));
             read(path)
         })
-        .ok_or_else(|| invalid("Không đọc được tệp đăng nhập của Kiro IDE."))?;
+        .ok_or_else(|| invalid("Can't read the Kiro IDE sign-in file."))?;
     let text = |v: &Value, k: &str| get_str(v, k).filter(|s| !s.is_empty()).map(str::to_owned);
     let refresh = text(&v, "refreshToken")
-        .ok_or_else(|| invalid("Đăng nhập Kiro IDE thiếu refreshToken. Đăng nhập lại trong Kiro."))?;
+        .ok_or_else(|| invalid("The Kiro IDE sign-in has no refreshToken. Sign in to Kiro again."))?;
     let mut token = LoginToken {
         source: sha256_hex(&refresh),
         refresh_token: refresh,
@@ -185,7 +185,7 @@ fn read_ide_token(path: &Path) -> Result<LoginToken> {
         client_secret: text(&v, "clientSecret"),
     };
     if token.region.as_deref().is_some_and(|r| !valid_region(r)) {
-        return Err(invalid("Region trong đăng nhập Kiro IDE không hợp lệ."));
+        return Err(invalid("Invalid region in the Kiro IDE sign-in."));
     }
     if let Some(hash) = text(&v, "clientIdHash").filter(|_| token.client_id.is_none()) {
         let safe = hash.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
@@ -193,12 +193,12 @@ fn read_ide_token(path: &Path) -> Result<LoginToken> {
             .then(|| read(&path.with_file_name(format!("{hash}.json"))))
             .flatten();
         let registration =
-            registration.ok_or_else(|| invalid("Thiếu tệp đăng ký SSO của Kiro IDE. Đăng nhập lại trong Kiro."))?;
+            registration.ok_or_else(|| invalid("The Kiro IDE SSO registration is missing. Sign in to Kiro again."))?;
         token.client_id = text(&registration, "clientId");
         token.client_secret = text(&registration, "clientSecret");
     }
     if token.client_id.is_some() != token.client_secret.is_some() {
-        return Err(invalid("Đăng nhập SSO của Kiro IDE thiếu clientId hoặc clientSecret."));
+        return Err(invalid("The Kiro IDE SSO sign-in has no clientId or clientSecret."));
     }
     Ok(token)
 }
@@ -207,13 +207,11 @@ fn read_ide_token(path: &Path) -> Result<LoginToken> {
 fn read_cli_token(path: &Path) -> Result<LoginToken> {
     use rusqlite::{Connection, OpenFlags, OptionalExtension};
     if !path.is_file() {
-        return Err(missing(
-            "Chưa thấy đăng nhập Kiro CLI trên máy này. Chạy: kiro-cli login",
-        ));
+        return Err(missing("No Kiro CLI sign-in found. Run: kiro-cli login"));
     }
     let unreadable = |e: rusqlite::Error| {
         tracing::warn!("kiro-cli: {e}");
-        invalid("Không đọc được dữ liệu đăng nhập của Kiro CLI.")
+        invalid("Can't read the Kiro CLI sign-in.")
     };
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(unreadable)?;
     db.busy_timeout(Duration::from_secs(2)).map_err(unreadable)?;
@@ -233,7 +231,7 @@ fn read_cli_token(path: &Path) -> Result<LoginToken> {
     let text = |v: &Value, k: &str| get_str(v, k).filter(|s| !s.is_empty()).map(str::to_owned);
     let login = entry(&["kirocli:social:token", "kirocli:odic:token", "codewhisperer:odic:token"])?;
     let Some((login, refresh)) = login.and_then(|v| text(&v, "refresh_token").map(|r| (v, r))) else {
-        return Err(missing("Kiro CLI chưa đăng nhập. Chạy: kiro-cli login"));
+        return Err(missing("Kiro CLI is signed out. Run: kiro-cli login"));
     };
     let mut token = LoginToken {
         source: sha256_hex(&refresh),
@@ -261,12 +259,10 @@ fn read_cli_token(path: &Path) -> Result<LoginToken> {
         token.profile_arn = text(&profile, "arn");
     }
     if token.region.as_deref().is_some_and(|r| !valid_region(r)) {
-        return Err(invalid("Region trong đăng nhập Kiro CLI không hợp lệ."));
+        return Err(invalid("Invalid region in the Kiro CLI sign-in."));
     }
     if token.client_id.is_some() != token.client_secret.is_some() {
-        return Err(invalid(
-            "Đăng nhập SSO của Kiro CLI thiếu client_id hoặc client_secret.",
-        ));
+        return Err(invalid("The Kiro CLI SSO sign-in has no client_id or client_secret."));
     }
     Ok(token)
 }
@@ -379,7 +375,7 @@ impl Kiro {
                     key = Some(k);
                     None
                 }
-                Ok(None) => Some("Chưa có API key của Kiro.".to_owned()),
+                Ok(None) => Some("No Kiro API key.".to_owned()),
                 Err(e) => Some(e.message),
             },
             kind => self.read_login(kind).err().map(|e| e.message),
@@ -393,7 +389,7 @@ impl Kiro {
                 if k.len() >= 16 {
                     format!("…{}", crate::protocol::tail(&k, 4))
                 } else {
-                    "đã lưu".into()
+                    "saved".into()
                 }
             }),
             problem,
@@ -412,9 +408,7 @@ impl Kiro {
         let mut list: Vec<&Account> = accounts.iter().filter(|a| !a.off).collect();
         list.sort_by_key(|a| resting.get(&a.id).is_some_and(|(until, _)| *until > now));
         if list.is_empty() {
-            return Err(missing(
-                "Chưa có tài khoản Kiro nào được bật. Mở tg-hydra, vào Cài đặt để thêm.",
-            ));
+            return Err(missing("No Kiro account is on. Add one in Accounts."));
         }
         Ok(list)
     }
@@ -425,9 +419,8 @@ impl Kiro {
         let kind = account.kind;
         if kind == SignIn::ApiKey {
             let key = self.api_key(account)?;
-            let (access, _) = key.ok_or_else(|| {
-                missing("Chưa có API key của Kiro. Mở tg-hydra, vào Cài đặt để dán key, hoặc chạy: tg-hydra key set")
-            })?;
+            let (access, _) =
+                key.ok_or_else(|| missing("No Kiro API key. Add one in Accounts, or run: tg-hydra key set"))?;
             return Ok(Token {
                 access,
                 kind,
@@ -485,7 +478,7 @@ impl Kiro {
                 502,
                 "kiro_login_expired",
                 format!(
-                    "Không làm mới được đăng nhập {} (HTTP {}). {}",
+                    "Couldn't refresh the {} sign-in (HTTP {}). {}",
                     kind.label(),
                     status.as_u16(),
                     kind.again()
@@ -618,7 +611,7 @@ impl Kiro {
             return Err(first);
         }
         Err(HttpError {
-            message: format!("Không tài khoản Kiro nào dùng được. {}", all.join(" ")),
+            message: format!("No Kiro account is usable. {}", all.join(" ")),
             ..first
         })
     }
@@ -677,13 +670,8 @@ impl Kiro {
             let response = send(request, link).await?;
             if response.status().is_success() {
                 let data: Value = response.json().await.unwrap_or_default();
-                return parse_usage(&data).ok_or_else(|| {
-                    err(
-                        502,
-                        "kiro_usage_unknown",
-                        "Kiro trả về thông tin credit ở dạng chưa biết.",
-                    )
-                });
+                return parse_usage(&data)
+                    .ok_or_else(|| err(502, "kiro_usage_unknown", "Kiro returned credits in an unknown format."));
             }
             if matches!(response.status().as_u16(), 401 | 403) && account.kind != SignIn::ApiKey && attempt == 0 {
                 token = self.token(account, Some(&token.access), link).await?;
@@ -729,13 +717,13 @@ async fn refusal(response: Response, sign_in: SignIn, s: &Settings) -> HttpError
         (401 | 403, SignIn::ApiKey) => (
             502,
             "kiro_key_rejected".to_owned(),
-            format!("Kiro không nhận API key (HTTP {status}{detail}). {}", sign_in.again()),
+            format!("Kiro rejected the API key (HTTP {status}{detail}). {}", sign_in.again()),
         ),
         (401 | 403, _) => (
             502,
             "kiro_login_expired".to_owned(),
             format!(
-                "Kiro không nhận đăng nhập {} (HTTP {status}{detail}). {}",
+                "Kiro rejected the {} sign-in (HTTP {status}{detail}). {}",
                 sign_in.label(),
                 sign_in.again()
             ),
@@ -743,25 +731,22 @@ async fn refusal(response: Response, sign_in: SignIn, s: &Settings) -> HttpError
         (402, _) => (
             402,
             OUT_OF_CREDIT.to_owned(),
-            format!("Tài khoản Kiro hết credit (HTTP {status}{detail})."),
+            format!("Kiro account is out of credits (HTTP {status}{detail})."),
         ),
         (530, _) => (
             502,
             "kiro_http_530".into(),
-            format!(
-                "Không có Kiro API ở region “{}”. Đổi region trong Cài đặt.",
-                s.api_region
-            ),
+            format!("No Kiro API in region “{}”. Change it in Settings.", s.api_region),
         ),
         (400 | 429, _) => (
             status,
             format!("kiro_http_{status}"),
-            format!("Kiro trả lỗi HTTP {status}{detail}"),
+            format!("Kiro error: HTTP {status}{detail}"),
         ),
         _ => (
             502,
             format!("kiro_http_{status}"),
-            format!("Kiro trả lỗi HTTP {status}{detail}"),
+            format!("Kiro error: HTTP {status}{detail}"),
         ),
     };
     tracing::warn!("{code}{detail}");
@@ -780,18 +765,18 @@ pub fn parse_usage(v: &Value) -> Option<Usage> {
     };
     let mut credits = Vec::new();
     for b in list(v, "usageBreakdownList") {
-        credits.extend(entry("Credit", b, b.get("nextDateReset").or(v.get("nextDateReset"))));
+        credits.extend(entry("Credits", b, b.get("nextDateReset").or(v.get("nextDateReset"))));
         if let Some(t) = b
             .get("freeTrialInfo")
             .filter(|t| get_str(t, "freeTrialStatus") == Some("ACTIVE"))
         {
-            credits.extend(entry("Dùng thử", t, t.get("freeTrialExpiry")));
+            credits.extend(entry("Trial", t, t.get("freeTrialExpiry")));
         }
         for bonus in list(b, "bonuses")
             .iter()
             .filter(|b| get_str(b, "status") != Some("EXHAUSTED"))
         {
-            credits.extend(entry("Tặng thêm", bonus, bonus.get("expiresAt")));
+            credits.extend(entry("Bonus", bonus, bonus.get("expiresAt")));
         }
     }
     (!credits.is_empty()).then(|| Usage {
@@ -819,7 +804,7 @@ mod tests {
         assert_eq!(u.plan.as_deref(), Some("KIRO PRO"));
         assert_eq!(
             u.credits.iter().map(|c| c.label).collect::<Vec<_>>(),
-            ["Credit", "Tặng thêm"]
+            ["Credits", "Bonus"]
         );
         assert_eq!(
             (u.credits[0].used, u.credits[0].reset_at),
@@ -971,7 +956,7 @@ mod tests {
         let (_, name) = kiro.chat(&mut json!({}), &list, &link).await.unwrap();
         assert_eq!((name.as_str(), seen()), ("GOOD", vec!["empty".into(), "good".into()]));
         let status = kiro.status(&list[1]);
-        assert!(status.resting_until > Some(now_ms()) && status.rest_reason.unwrap().contains("hết credit"));
+        assert!(status.resting_until > Some(now_ms()) && status.rest_reason.unwrap().contains("out of credits"));
         // For a while the empty one is not asked again.
         kiro.chat(&mut json!({}), &list, &link).await.unwrap();
         assert_eq!(seen(), ["good"]);

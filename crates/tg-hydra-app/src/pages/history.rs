@@ -3,7 +3,7 @@ use super::overview::period_bar;
 use crate::api::{Api, Load};
 use crate::app::{Ask, Hydra};
 use crate::format::{Period, encode, num, number, period};
-use crate::widgets::{Icon, Look, icon_button, input, muted, notice, segments, title};
+use crate::widgets::{Icon, Look, icon_button, muted, notice, search_input, segments, title};
 use eframe::egui::{Align, Layout, ScrollArea, Ui, vec2};
 use serde_json::Value;
 use std::sync::mpsc::Receiver;
@@ -44,18 +44,22 @@ const SIZE: i64 = 50;
 impl Hydra {
     pub fn page_history(&mut self, ui: &mut Ui, api: &Api) {
         let (mut export, mut clear, mut refresh) = (false, false, false);
-        title(
-            ui,
-            "Lịch sử",
-            "Mọi yêu cầu đã đi qua tg-hydra, chỉ lưu trên máy này.",
-            |ui| {
-                clear = icon_button(ui, None, "Xoá lịch sử", Look::Danger).clicked();
-                export = icon_button(ui, Some(Icon::Download), "Xuất CSV", Look::Normal).clicked();
-                refresh = icon_button(ui, Some(Icon::Refresh), "", Look::Normal)
-                    .on_hover_text("Làm mới")
-                    .clicked();
-            },
-        );
+        let mut split_bottom = self.log_split_bottom;
+        title(ui, "History", "Stored only on this computer.", |ui| {
+            clear = icon_button(ui, None, "Clear history", Look::Danger).clicked();
+            export = icon_button(ui, Some(Icon::Download), "Export CSV", Look::Normal).clicked();
+            refresh = icon_button(ui, Some(Icon::Refresh), "", Look::Normal)
+                .on_hover_text("Refresh")
+                .clicked();
+            segments(
+                ui,
+                &mut split_bottom,
+                &[(true, "Details below"), (false, "Details right")],
+            );
+        });
+        self.log_split_bottom = split_bottom;
+        let focus_search = self.focus_search;
+        let selected = self.selected_id().map(str::to_owned);
         let h = &mut self.history;
         ui.horizontal_wrapped(|ui| {
             period_bar(ui, &mut h.period, &mut h.back);
@@ -65,9 +69,13 @@ impl Hydra {
             segments(
                 ui,
                 &mut h.status,
-                &[(None, "Mọi kết quả"), (Some("ok"), "Xong"), (Some("error"), "Lỗi")],
+                &[
+                    (None, "All results"),
+                    (Some("ok"), "Success"),
+                    (Some("error"), "Failed"),
+                ],
             );
-            input(ui, &mut h.search, "Tìm theo model, lỗi, mã yêu cầu", 240.0, false);
+            search_input(ui, &mut h.search, "Search model, error or ID", 280.0, focus_search);
         });
         ui.add_space(8.0);
         let mut filter = period(h.period, h.back).0;
@@ -106,24 +114,24 @@ impl Hydra {
                     .auto_shrink(false)
                     .show(ui, |ui| {
                         let rows: Vec<&Value> = d["items"].as_array().into_iter().flatten().collect();
-                        open = table(ui, "history", &rows, false);
+                        open = table(ui, "history", &rows, false, selected.as_deref());
                     });
             });
             ui.horizontal(|ui| {
-                muted(ui, format!("{} yêu cầu", number(total as f64, 0)));
+                muted(ui, format!("{} requests", number(total as f64, 0)));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add_enabled_ui(h.page < pages, |ui| {
                         if icon_button(ui, Some(Icon::Right), "", Look::Normal)
-                            .on_hover_text("Trang sau")
+                            .on_hover_text("Next page")
                             .clicked()
                         {
                             h.page += 1;
                         }
                     });
-                    muted(ui, format!("Trang {} / {pages}", h.page));
+                    muted(ui, format!("Page {} of {pages}", h.page));
                     ui.add_enabled_ui(h.page > 1, |ui| {
                         if icon_button(ui, Some(Icon::Left), "", Look::Normal)
-                            .on_hover_text("Trang trước")
+                            .on_hover_text("Previous page")
                             .clicked()
                         {
                             h.page -= 1;
@@ -135,7 +143,7 @@ impl Hydra {
         if let Some(result) = exported {
             self.history.export = None;
             match result.and_then(|csv| save(&csv)) {
-                Ok(path) => self.say(format!("Đã lưu {path}"), false),
+                Ok(path) => self.say(format!("Saved to {path}"), false),
                 Err(e) => self.say(e, true),
             }
         }
@@ -149,16 +157,16 @@ impl Hydra {
 
     pub fn ask_clear(&mut self) {
         self.ask = Some(Ask {
-            title: "Xoá toàn bộ lịch sử?".into(),
-            text: "Xoá danh sách yêu cầu và nội dung đã lưu. Số liệu tổng theo ngày, tuần, tháng vẫn còn. Không khôi phục được.".into(),
-            yes: "Xoá lịch sử",
+            title: "Clear all history?".into(),
+            text: "Deletes requests and saved content. Usage totals stay. This can't be undone.".into(),
+            yes: "Clear history",
             danger: true,
             then: Box::new(|app| {
                 app.run("DELETE", "/api/requests", None, |app, r| match r {
                     Ok(v) => {
                         app.rows.retain(|r| r["status"] == 0);
                         app.history.load.refresh();
-                        app.say(format!("Đã xoá {} yêu cầu.", number(num(&v, "deleted"), 0)), false);
+                        app.say(format!("Requests deleted: {}.", number(num(&v, "deleted"), 0)), false);
                     }
                     Err(e) => app.say(e, true),
                 });
@@ -172,6 +180,6 @@ fn save(csv: &str) -> Result<String, String> {
     let home = hydra_core::config::home_dir().map_err(|e| e.to_string())?;
     let folder = Some(home.join("Downloads")).filter(|d| d.is_dir()).unwrap_or(home);
     let file = folder.join(format!("tg-hydra-{}.csv", chrono::Local::now().format("%Y%m%d-%H%M%S")));
-    std::fs::write(&file, csv).map_err(|e| format!("Không lưu được {}: {e}", file.display()))?;
+    std::fs::write(&file, csv).map_err(|e| format!("Couldn't save {}: {e}", file.display()))?;
     Ok(file.display().to_string())
 }

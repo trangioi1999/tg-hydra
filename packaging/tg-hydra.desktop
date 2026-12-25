@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=TG Hydra
-Comment=Dùng Claude Code với Kiro qua server trên máy
+Comment=Use Claude Code with Kiro through a server on your computer
 Exec=tg-hydra-app
 Icon=tg-hydra
 Terminal=false

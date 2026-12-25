@@ -32,6 +32,7 @@ pub struct Settings {
     pub compact_keep_tokens: i64,
     pub compact_model: String,
     pub auto_mode_model: String,
+    pub background_model: String,
     pub persistent_sessions: bool,
     pub tool_allowlist: Vec<String>,
     pub tool_denylist: Vec<String>,
@@ -52,7 +53,11 @@ impl Default for Settings {
             api_region: "us-east-1".into(),
             kiro_endpoint: "q".into(),
             kiro_version: "1.4.178".into(),
-            models: vec!["claude-sonnet-4.5".into(), "claude-haiku-4.5".into()],
+            models: vec![
+                "claude-opus-5.5".into(),
+                "claude-sonnet-5.5".into(),
+                "claude-haiku-5.5".into(),
+            ],
             input_credits_per_million: 0.0,
             output_credits_per_million: 0.0,
             monthly_credit_budget: 0.0,
@@ -66,8 +71,9 @@ impl Default for Settings {
             compact_enabled: false,
             compact_trigger_tokens: 120_000,
             compact_keep_tokens: 30_000,
-            compact_model: "claude-haiku-4.5".into(),
-            auto_mode_model: "claude-sonnet-5.5".into(),
+            compact_model: "claude-haiku-5.5".into(),
+            auto_mode_model: "claude-haiku-5.5".into(),
+            background_model: "claude-haiku-5.5".into(),
             persistent_sessions: true,
             tool_allowlist: vec![],
             tool_denylist: vec![],
@@ -116,19 +122,19 @@ impl Settings {
 
     pub fn validate(raw: Value) -> Result<Settings> {
         let bad = |m: String| -> HttpError { err(400, "invalid_settings", m) };
-        let mut s: Settings = serde_json::from_value(raw).map_err(|e| bad(format!("Cài đặt không hợp lệ: {e}")))?;
+        let mut s: Settings = serde_json::from_value(raw).map_err(|e| bad(format!("Invalid settings: {e}")))?;
         if !valid_region(&s.api_region) {
-            return Err(bad("Region không hợp lệ.".into()));
+            return Err(bad("Invalid region.".into()));
         }
         if !["q", "runtime"].contains(&s.kiro_endpoint.as_str()) {
-            return Err(bad("kiroEndpoint phải là q hoặc runtime.".into()));
+            return Err(bad("kiroEndpoint must be q or runtime.".into()));
         }
         if !re(&VERSION, &s.kiro_version) {
-            return Err(bad("Phiên bản Kiro phải có dạng 1.4.178.".into()));
+            return Err(bad("The Kiro version must look like 1.4.178.".into()));
         }
         s.models = unique(&s.models);
         if s.models.is_empty() || s.models.len() > 40 || s.models.iter().any(|m| !re(&MODEL, m)) {
-            return Err(bad("Cần từ 1 đến 40 model ID hợp lệ.".into()));
+            return Err(bad("Enter 1 to 40 valid model IDs.".into()));
         }
         for (name, v) in [
             ("inputCreditsPerMillion", s.input_credits_per_million),
@@ -136,7 +142,7 @@ impl Settings {
             ("monthlyCreditBudget", s.monthly_credit_budget),
         ] {
             if !(v.is_finite() && (0.0..=1e9).contains(&v)) {
-                return Err(bad(format!("{name} không hợp lệ.")));
+                return Err(bad(format!("{name} is invalid.")));
             }
         }
         for (name, v, min, max) in [
@@ -153,22 +159,27 @@ impl Settings {
             ("idleShutdownMinutes", s.idle_shutdown_minutes, 0, 1440),
         ] {
             if v < min || v > max {
-                return Err(bad(format!("{name} phải từ {min} đến {max}.")));
+                return Err(bad(format!("{name} must be from {min} to {max}.")));
             }
         }
         if !["off", "errors", "all"].contains(&s.capture_payloads.as_str()) {
-            return Err(bad("capturePayloads phải là off, errors hoặc all.".into()));
+            return Err(bad("capturePayloads must be off, errors or all.".into()));
         }
         if s.compact_keep_tokens >= s.compact_trigger_tokens {
-            return Err(bad("compactKeepTokens phải nhỏ hơn compactTriggerTokens.".into()));
+            return Err(bad("compactKeepTokens must be less than compactTriggerTokens.".into()));
         }
-        if !re(&MODEL, &s.compact_model) || !(s.auto_mode_model.is_empty() || re(&MODEL, &s.auto_mode_model)) {
-            return Err(bad("compactModel và autoModeModel phải là model ID của Kiro.".into()));
+        if !re(&MODEL, &s.compact_model)
+            || !(s.auto_mode_model.is_empty() || re(&MODEL, &s.auto_mode_model))
+            || !(s.background_model.is_empty() || re(&MODEL, &s.background_model))
+        {
+            return Err(bad(
+                "compactModel, autoModeModel and backgroundModel must be Kiro model IDs.".into(),
+            ));
         }
         for list in [&mut s.tool_allowlist, &mut s.tool_denylist] {
             *list = unique(list);
             if list.len() > 200 || list.iter().any(|t| !re(&TOOL, t)) {
-                return Err(bad("Danh sách tool: tối đa 200 tên, dùng * làm ký tự đại diện.".into()));
+                return Err(bad("Tool list: up to 200 names, * as wildcard.".into()));
             }
         }
         Ok(s)

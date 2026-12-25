@@ -3,12 +3,12 @@ use crate::app::{Ask, Hydra, stops};
 use crate::format::{moment, num, number, text};
 use crate::theme::{medium, mono, palette, regular, semibold};
 use crate::widgets::{
-    Icon, Look, button, card, cell, dialog, heading, icon_button, input, muted, notice, path, scroll, segments, status,
-    switch, title,
+    Icon, Look, button, card, cell, centered, claude_logo, dialog, heading, icon_button, input, muted, notice,
+    paint_icon, path, route_colors, scroll, segments, status, switch, title,
 };
 use eframe::egui::{
-    self, Align, ComboBox, CornerRadius, CursorIcon, Layout, RichText, Role, Sense, Stroke, StrokeKind, Ui, WidgetInfo,
-    vec2,
+    self, Align, Color32, ComboBox, CornerRadius, CursorIcon, Layout, Rect, RichText, Role, Sense, Stroke, StrokeKind,
+    Ui, WidgetInfo, pos2, vec2,
 };
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -100,8 +100,8 @@ impl Hydra {
     pub fn page_connect(&mut self, ui: &mut Ui, api: &Api) {
         title(
             ui,
-            "Kết nối",
-            "Chọn đường yêu cầu của Claude đi ra ngoài. Đổi được giữa chừng, không cần mở lại phiên.",
+            "Connect",
+            "Choose how Claude reaches its models. Switch any time.",
             |_| {},
         );
         if let Some(e) = self.connections.error.clone() {
@@ -111,38 +111,37 @@ impl Hydra {
             return;
         };
         scroll().show(ui, |ui| {
-            let off = c["connected"] != true;
-            card(ui, |ui| {
-                path(ui, &stops(&c), off, self.running() > 0);
-                ui.add_space(10.0);
-                self.modes(ui, &c, off);
-            });
-            ui.add_space(12.0);
-            self.entries(ui, &c, false);
-            ui.add_space(12.0);
-            self.entries(ui, &c, true);
-            ui.add_space(12.0);
-            self.desktop(ui, api);
-            ui.add_space(12.0);
-            card(ui, |ui| {
-                heading(ui, "Nối công cụ khác");
-                muted(
-                    ui,
-                    "Công cụ nào dùng được địa chỉ Anthropic hoặc OpenAI tuỳ chỉnh đều đi qua đây được.",
-                );
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(api.config.base_url()).font(mono(12.5)));
-                    if button(ui, "Chép địa chỉ", Look::Normal).clicked() {
-                        ui.ctx().copy_text(api.config.base_url());
-                        self.say("Đã chép địa chỉ.", false);
-                    }
-                    if button(ui, "Chép khoá", Look::Normal)
-                        .on_hover_text("Khoá chỉ dùng trên máy này, không phải API key của Kiro")
-                        .clicked()
-                    {
-                        ui.ctx().copy_text(api.config.key.clone());
-                        self.say("Đã chép khoá. Khoá này chỉ dùng được trên máy này.", false);
-                    }
+            centered(ui, 1080.0, |ui| {
+                let off = c["connected"] != true;
+                card(ui, |ui| {
+                    path(ui, &stops(&c), off, self.running() > 0);
+                    ui.add_space(10.0);
+                    self.modes(ui, &c, off);
+                });
+                ui.add_space(12.0);
+                self.entries(ui, &c, false);
+                ui.add_space(12.0);
+                self.entries(ui, &c, true);
+                ui.add_space(12.0);
+                self.desktop(ui, api);
+                ui.add_space(12.0);
+                card(ui, |ui| {
+                    heading(ui, "Other tools");
+                    muted(ui, "For any tool that accepts a custom Anthropic or OpenAI URL.");
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(api.config.base_url()).font(mono(12.5)));
+                        if button(ui, "Copy URL", Look::Normal).clicked() {
+                            ui.ctx().copy_text(api.config.base_url());
+                            self.say("URL copied.", false);
+                        }
+                        if button(ui, "Copy key", Look::Normal)
+                            .on_hover_text("Works on this computer only. Not your Kiro API key")
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(api.config.key.clone());
+                            self.say("Key copied.", false);
+                        }
+                    });
                 });
             });
         });
@@ -155,35 +154,32 @@ impl Hydra {
         let p = palette(ui);
         card(ui, |ui| {
             ui.horizontal(|ui| {
+                claude_logo(ui, 22.0, false);
                 heading(ui, "Claude Desktop");
                 let Some(d) = &d else { return };
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if d["connected"] == true {
-                        if button(ui, "Gỡ", Look::Danger).clicked() {
+                        if button(ui, "Disconnect", Look::Danger).clicked() {
                             self.ask_desktop(false);
                         }
-                        status(ui, p.good, "Đã nối");
-                    } else {
-                        if d["installed"] == true {
-                            if button(ui, "Nối", Look::Primary).clicked() {
-                                self.ask_desktop(true);
-                            }
-                        } else if button(ui, "Kiểm tra lại", Look::Normal).clicked() {
-                            self.connect.desktop.refresh();
+                        status(ui, p.good, "Connected");
+                    } else if d["installed"] == true {
+                        if button(ui, "Connect", Look::Primary).clicked() {
+                            self.ask_desktop(true);
                         }
+                    } else if button(ui, "Check again", Look::Normal).clicked() {
+                        self.connect.desktop.refresh();
                     }
                 });
             });
             muted(
                 ui,
                 match &d {
-                    Some(d) if d["connected"] == true => {
-                        "App đi theo Local, Proxy hoặc Gateway chọn ở trên. Đổi giữa chừng không cần mở lại app."
-                    }
+                    Some(d) if d["connected"] == true => "Follows the mode chosen above.",
                     Some(d) if d["installed"] != true => {
-                        "Chưa thấy Claude Desktop trên máy này. Cài rồi mở app một lần, sau đó kiểm tra lại."
+                        "Not found. Install Claude Desktop, open it once, then check again."
                     }
-                    _ => "Cho Cowork và Code trong app Claude Desktop dùng chung server và tài khoản Kiro này.",
+                    _ => "Use this server for Cowork and Code in Claude Desktop.",
                 },
             );
             if let Some(e) = &self.connect.desktop.error {
@@ -192,21 +188,21 @@ impl Hydra {
         });
     }
     fn ask_desktop(&mut self, on: bool) {
-        let after = "Thoát hẳn Claude Desktop (cả biểu tượng ở khay) rồi mở lại để áp dụng.";
+        let after = "Quit and reopen Claude Desktop to apply.";
         let what = if on {
-            "Thêm một cấu hình TG Hydra vào Claude Desktop và chọn nó. App sẽ chuyển sang chế độ dùng server riêng, không dùng tài khoản Claude của bạn cho tới khi gỡ."
+            "Claude Desktop will use this server instead of your Claude account."
         } else {
-            "Xoá cấu hình TG Hydra khỏi Claude Desktop và trả lại lựa chọn trước đó."
+            "Claude Desktop goes back to its previous setup."
         };
         self.ask = Some(Ask {
             title: if on {
-                "Nối Claude Desktop?"
+                "Connect Claude Desktop?"
             } else {
-                "Gỡ khỏi Claude Desktop?"
+                "Disconnect Claude Desktop?"
             }
             .into(),
             text: format!("{what} {after}"),
-            yes: if on { "Nối" } else { "Gỡ" },
+            yes: if on { "Connect" } else { "Disconnect" },
             danger: !on,
             then: Box::new(move |app| {
                 app.run("PUT", "/api/desktop", Some(json!({ "on": on })), move |app, r| {
@@ -234,69 +230,89 @@ impl Hydra {
         let system = !text(c, "systemProxy").is_empty();
         let proxy = first("proxies", "proxy").or(system.then(|| "system".to_owned()));
         let options = [
-            ("local", "Local", "Từ máy này thẳng tới Kiro", Some(String::new())),
-            ("proxy", "Proxy", "Tới Kiro qua một proxy", proxy),
+            (
+                "local",
+                "Local",
+                "Straight to Kiro. Lowest latency.",
+                Icon::Bolt,
+                Some(String::new()),
+            ),
+            (
+                "proxy",
+                "Proxy",
+                "To Kiro through an HTTP or SOCKS5 proxy.",
+                Icon::Shield,
+                proxy,
+            ),
             (
                 "gateway",
                 "Gateway",
-                "Chuyển cho một gateway khác",
+                "To tg-gateway, LiteLLM or a compatible endpoint.",
+                Icon::Globe,
                 first("gateways", "gateway"),
             ),
-            ("off", "Không đi", "Claude chạy như khi chưa cài", Some(String::new())),
+            (
+                "off",
+                crate::app::OFF,
+                "Claude uses Anthropic, without Kiro.",
+                Icon::Power,
+                Some(String::new()),
+            ),
         ];
+        // Spacious 2x2 grid so descriptions are never clipped.
         let gap = 10.0;
-        // Two by two when there is little room.
-        let per_row = if ui.available_width() < 640.0 { 2 } else { 4 };
-        let width = (ui.available_width() - gap * (per_row - 1) as f32) / per_row as f32;
+        let width = (ui.available_width() - gap) / 2.0;
         let mut pick = None;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(gap, gap);
-            for (mode, name, note, id) in options {
+            for (mode, name, note, icon, id) in options {
                 let on = mode == now;
-                let (rect, r) = ui.allocate_exact_size(vec2(width - 0.5, 62.0), Sense::click());
+                let (soft, color) = route_colors(p, mode);
+                let (rect, r) = ui.allocate_exact_size(vec2(width - 0.5, 68.0), Sense::click());
                 r.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, on, name));
                 let line = if on || r.has_focus() {
-                    Stroke::new(1.5, p.accent)
+                    Stroke::new(1.5, color)
                 } else {
                     Stroke::new(1.0, p.line)
                 };
                 let fill = if on {
-                    p.accent_soft
+                    soft
                 } else if r.hovered() {
                     p.fill
                 } else {
                     p.surface
                 };
                 ui.painter()
-                    .rect(rect, CornerRadius::same(10), fill, line, StrokeKind::Inside);
-                let ring = rect.left_top() + vec2(19.0, 21.0);
+                    .rect(rect, CornerRadius::same(11), fill, line, StrokeKind::Inside);
+                // Colored icon badge on the left
+                let badge = Rect::from_min_size(pos2(rect.left() + 12.0, rect.center().y - 16.0), vec2(32.0, 32.0));
                 ui.painter()
-                    .circle_stroke(ring, 6.5, Stroke::new(1.5, if on { p.accent } else { p.faint }));
-                if on {
-                    ui.painter().circle_filled(ring, 3.5, p.accent);
-                }
-                let note = if id.is_none() {
-                    "Chưa có, bấm để thêm"
-                } else {
-                    note
-                };
+                    .rect_filled(badge, CornerRadius::same(9), if on { color } else { soft });
+                paint_icon(
+                    ui.painter(),
+                    icon,
+                    badge.center(),
+                    16.0,
+                    if on { Color32::WHITE } else { color },
+                );
+                let note = if id.is_none() { "Not set up. Click to add" } else { note };
                 cell(
                     ui.painter(),
-                    rect.left() + 34.0,
-                    rect.top() + 21.0,
-                    width - 42.0,
+                    rect.left() + 54.0,
+                    rect.top() + 23.0,
+                    width - 66.0,
                     name,
-                    medium(13.5),
+                    semibold(13.5),
                     p.ink,
                     false,
                 );
                 cell(
                     ui.painter(),
-                    rect.left() + 34.0,
-                    rect.top() + 42.0,
-                    width - 42.0,
+                    rect.left() + 54.0,
+                    rect.top() + 45.0,
+                    width - 66.0,
                     note,
-                    regular(11.5),
+                    regular(11.8),
                     p.muted,
                     false,
                 );
@@ -314,8 +330,8 @@ impl Hydra {
             ui.add_space(6.0);
             let testing = self.connect.testing.contains("local/");
             if testing {
-                muted(ui, "Đang kiểm tra…");
-            } else if button(ui, "Kiểm tra đường tới Kiro", Look::Normal).clicked() {
+                muted(ui, "Testing…");
+            } else if button(ui, "Test Kiro", Look::Normal).clicked() {
                 self.test("local", "");
             }
         }
@@ -330,10 +346,7 @@ impl Hydra {
         let mut items: Vec<Value> = c[list].as_array().cloned().unwrap_or_default();
         let system = text(c, "systemProxy");
         if !gateway && !system.is_empty() {
-            items.insert(
-                0,
-                json!({ "id": "system", "name": "Proxy của hệ điều hành", "url": system }),
-            );
+            items.insert(0, json!({ "id": "system", "name": "System proxy", "url": system }));
         }
         card(ui, |ui| {
             ui.horizontal(|ui| {
@@ -342,7 +355,7 @@ impl Hydra {
                     if icon_button(
                         ui,
                         Some(Icon::Plus),
-                        if gateway { "Thêm gateway" } else { "Thêm proxy" },
+                        if gateway { "Add gateway" } else { "Add proxy" },
                         Look::Normal,
                     )
                     .clicked()
@@ -355,9 +368,9 @@ impl Hydra {
                 muted(
                     ui,
                     if gateway {
-                        "tg-gateway, LiteLLM hay địa chỉ nào tương thích Anthropic đều dùng được."
+                        "Any Anthropic-compatible URL works."
                     } else {
-                        "Dành cho máy ở sau tường lửa. Nhận http, https, socks5 và socks5h."
+                        "Supports http, https, socks5 and socks5h."
                     },
                 );
             }
@@ -378,19 +391,19 @@ impl Hydra {
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if id != "system" {
-                            if button(ui, "Xoá", Look::Danger).clicked() {
+                            if button(ui, "Delete", Look::Danger).clicked() {
                                 self.ask_delete(kind, list, e, used);
                             }
-                            if button(ui, "Sửa", Look::Normal).clicked() {
+                            if button(ui, "Edit", Look::Normal).clicked() {
                                 self.connect.form = Some(Form::new(gateway, e));
                             }
                         }
-                        if button(ui, "Kiểm tra", Look::Normal).clicked() {
+                        if button(ui, "Test", Look::Normal).clicked() {
                             self.test(kind, id);
                         }
                         if used {
-                            status(ui, p.accent, "Đang dùng");
-                        } else if button(ui, "Dùng", Look::Primary).clicked() {
+                            status(ui, p.accent, "In use");
+                        } else if button(ui, "Use", Look::Primary).clicked() {
                             self.use_mode(kind, id);
                         }
                     });
@@ -402,28 +415,28 @@ impl Hydra {
         let p = palette(ui);
         let t = &e["tested"];
         if self.connect.testing.contains(key) {
-            status(ui, p.accent, "Đang kiểm tra…");
+            status(ui, p.accent, "Testing…");
         } else if t["ok"] == true {
-            let note = format!("{} · lúc {}", text(t, "message"), moment(t["at"].as_i64().unwrap_or(0)));
-            status(ui, p.good, &format!("Sẵn sàng · {} ms", number(num(t, "ms"), 0))).on_hover_text(note);
+            let note = format!("{} · at {}", text(t, "message"), moment(t["at"].as_i64().unwrap_or(0)));
+            status(ui, p.good, &format!("Ready · {} ms", number(num(t, "ms"), 0))).on_hover_text(note);
         } else if t.is_object() {
-            status(ui, p.bad, "Lỗi");
+            status(ui, p.bad, "Failed");
             ui.label(RichText::new(text(t, "message")).font(regular(12.0)).color(p.bad));
         } else {
-            status(ui, p.faint, "Chưa kiểm tra");
+            status(ui, p.faint, "Not tested");
         }
     }
     fn ask_delete(&mut self, kind: &'static str, list: &'static str, e: &Value, used: bool) {
         let id = text(e, "id").to_owned();
         let name = text(e, "name");
         self.ask = Some(Ask {
-            title: format!("Xoá {name}?"),
+            title: format!("Delete {name}?"),
             text: if used {
-                format!("Đang dùng {kind} này. Xoá xong, yêu cầu tiếp theo sẽ đi thẳng tới Kiro.")
+                format!("This {kind} is in use. The next request will go straight to Kiro.")
             } else {
-                "Mật khẩu hoặc token đã lưu cũng bị xoá.".into()
+                "Its saved password or token is deleted too.".into()
             },
-            yes: "Xoá",
+            yes: "Delete",
             danger: true,
             then: Box::new(move |app| {
                 app.run("DELETE", &format!("/api/connections/{list}/{id}"), None, |app, r| {
@@ -443,7 +456,7 @@ impl Hydra {
         let modal = dialog(ctx, "entry", 460.0, |ui| {
             let what = if f.gateway { "gateway" } else { "proxy" };
             ui.label(
-                RichText::new(format!("{} {what}", if f.id.is_empty() { "Thêm" } else { "Sửa" })).font(semibold(16.0)),
+                RichText::new(format!("{} {what}", if f.id.is_empty() { "Add" } else { "Edit" })).font(semibold(16.0)),
             );
             ui.add_space(6.0);
             let field = |ui: &mut Ui, label: &str, text: &mut String, hint: &str, secret: bool| {
@@ -454,21 +467,17 @@ impl Hydra {
             };
             field(
                 ui,
-                "Tên",
+                "Name",
                 &mut f.name,
-                if f.gateway {
-                    "tg-gateway của tôi"
-                } else {
-                    "Proxy văn phòng"
-                },
+                if f.gateway { "My gateway" } else { "Office proxy" },
                 false,
             );
             if f.gateway {
-                segments(ui, &mut f.paste, &[(false, "Điền từng ô"), (true, "Dán JSON")]);
+                segments(ui, &mut f.paste, &[(false, "Form"), (true, "Paste JSON")]);
                 ui.add_space(6.0);
             }
             if f.gateway && f.paste {
-                muted(ui, "Dán khối \"env\" giống trong settings.json của Claude Code.");
+                muted(ui, "Paste the \"env\" block from Claude Code's settings.json.");
                 let hint = "{\n  \"ANTHROPIC_BASE_URL\": \"https://…\",\n  \"ANTHROPIC_AUTH_TOKEN\": \"…\"\n}";
                 let edit = egui::TextEdit::multiline(&mut f.env)
                     .hint_text(hint)
@@ -478,29 +487,23 @@ impl Hydra {
                 ui.add(edit);
             } else {
                 let hint = if f.gateway {
-                    "https://gateway.cua-ban.vn"
+                    "https://gateway.example.com"
                 } else {
-                    "http://proxy.congty.vn:3128 hoặc socks5://…"
+                    "http://proxy.company.com:3128 or socks5://…"
                 };
-                field(ui, "Địa chỉ", &mut f.url, hint, false);
+                field(ui, "URL", &mut f.url, hint, false);
                 if !f.gateway {
-                    field(
-                        ui,
-                        "Tài khoản",
-                        &mut f.username,
-                        "Bỏ trống nếu proxy không cần đăng nhập",
-                        false,
-                    );
+                    field(ui, "Username", &mut f.username, "Optional", false);
                 }
                 let mut secret = f.secret.clone().unwrap_or_default();
                 let hint = if f.has_secret {
-                    "Đã lưu. Gõ để thay"
+                    "Saved. Type to replace"
                 } else {
-                    "Lưu trong Keychain của máy"
+                    "Stored in the system keychain"
                 };
                 if field(
                     ui,
-                    if f.gateway { "Token" } else { "Mật khẩu" },
+                    if f.gateway { "Token" } else { "Password" },
                     &mut secret,
                     hint,
                     true,
@@ -510,7 +513,7 @@ impl Hydra {
                     f.secret = Some(secret).filter(|s| !s.is_empty());
                 }
                 if f.gateway {
-                    let label = "Gửi token bằng header x-api-key";
+                    let label = "Send the token as x-api-key";
                     ui.horizontal(|ui| {
                         switch(ui, &mut f.api_key_header, label);
                         ui.label(label);
@@ -518,20 +521,20 @@ impl Hydra {
                 } else {
                     field(
                         ui,
-                        "Không qua proxy",
+                        "Bypass proxy for",
                         &mut f.no_proxy,
-                        "Tên máy cách nhau bằng dấu phẩy",
+                        "Hosts, separated by commas",
                         false,
                     );
                 }
             }
             if f.gateway {
                 ui.add_space(4.0);
-                ui.label(RichText::new("Tới gateway qua proxy").font(medium(12.5)));
+                ui.label(RichText::new("Proxy for this gateway").font(medium(12.5)));
                 let proxies = c["proxies"].as_array().cloned().unwrap_or_default();
                 let mut choices = vec![
-                    (String::new(), "Không".to_owned()),
-                    ("system".into(), "Proxy của hệ điều hành".into()),
+                    (String::new(), "None".to_owned()),
+                    ("system".into(), "System proxy".into()),
                 ];
                 choices.extend(
                     proxies
@@ -541,7 +544,7 @@ impl Hydra {
                 let now = choices
                     .iter()
                     .find(|(id, _)| *id == f.proxy)
-                    .map_or("Không", |(_, n)| n.as_str())
+                    .map_or("None", |(_, n)| n.as_str())
                     .to_owned();
                 ComboBox::from_id_salt("gateway-proxy")
                     .width(260.0)
@@ -552,18 +555,18 @@ impl Hydra {
                         }
                     });
                 if !f.paste {
-                    egui::CollapsingHeader::new("Đổi tên model")
+                    egui::CollapsingHeader::new("Model names")
                         .id_salt("map")
                         .show(ui, |ui| {
-                            muted(ui, "Khi gateway dùng tên khác. Bỏ trống là giữ tên Claude Code gửi.");
-                            for (label, value) in ["Mặc định", "Opus", "Sonnet", "Haiku"].iter().zip(&mut f.map) {
+                            muted(ui, "Only if the gateway uses different names.");
+                            for (label, value) in ["Default", "Opus", "Sonnet", "Haiku"].iter().zip(&mut f.map) {
                                 ui.horizontal(|ui| {
                                     ui.allocate_ui(vec2(70.0, 28.0), |ui| ui.label(*label));
                                     input(ui, value, "", 230.0, false);
                                     if !f.models.is_empty() {
                                         ComboBox::from_id_salt(("model", *label))
                                             .width(110.0)
-                                            .selected_text("Chọn")
+                                            .selected_text("Choose")
                                             .show_ui(ui, |ui| {
                                                 for m in &f.models {
                                                     ui.selectable_value(value, m.clone(), m);
@@ -582,17 +585,8 @@ impl Hydra {
             ui.add_space(12.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_enabled_ui(!f.saving, |ui| {
-                    save = button(
-                        ui,
-                        if f.saving {
-                            "Đang lưu…"
-                        } else {
-                            "Lưu và kiểm tra"
-                        },
-                        Look::Primary,
-                    )
-                    .clicked();
-                    close = button(ui, "Huỷ", Look::Normal).clicked();
+                    save = button(ui, if f.saving { "Saving…" } else { "Save and test" }, Look::Primary).clicked();
+                    close = button(ui, "Cancel", Look::Normal).clicked();
                 });
             });
         });

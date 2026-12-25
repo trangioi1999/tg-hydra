@@ -8,16 +8,16 @@ use std::io::Write;
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// Chờ và in tiếp khi có yêu cầu mới
+    /// Wait and print new requests as they arrive
     #[arg(short, long)]
     follow: bool,
-    /// Số dòng gần nhất
+    /// Number of latest lines
     #[arg(short = 'n', long, default_value_t = 30)]
     lines: u16,
-    /// Chỉ hiện một cách kết nối: local, proxy hoặc gateway
+    /// Show one mode only: local, proxy or gateway
     #[arg(long)]
     mode: Option<String>,
-    /// Chỉ hiện lỗi
+    /// Show errors only
     #[arg(long)]
     errors: bool,
 }
@@ -25,21 +25,20 @@ pub struct Args {
 pub fn show(config: &Config, args: &Args) -> Outcome {
     let mut out = std::io::stdout();
     let mut done = false;
-    lifecycle::follow(config, args.lines, |v| {
+    lifecycle::follow(config, args.lines, false, |v| {
         if v["type"] == "ready" {
             done = !args.follow;
             return args.follow;
+        }
+        if v["type"] != "request" {
+            return true;
         }
         let r = &v["request"];
         let hidden = args.mode.as_deref().is_some_and(|m| r["mode"] != m)
             || (args.errors && r["status"].as_i64().unwrap_or(0) < 400);
         hidden || writeln!(out, "{}", format_row(r)).is_ok()
     })?;
-    if done {
-        Ok(())
-    } else {
-        Err("Server đã dừng.".into())
-    }
+    if done { Ok(()) } else { Err("Server stopped.".into()) }
 }
 
 fn tokens(v: &Value) -> String {
@@ -63,7 +62,7 @@ pub fn format_row(r: &Value) -> String {
     let head = format!("{time}  {route:<18} {:<20} {:<10}", text("model"), text("agent"));
     let status = r["status"].as_i64().unwrap_or(0);
     if status == 0 {
-        return format!("{head} … đang chạy");
+        return format!("{head} … running");
     }
     let credit = r["reported_credits"]
         .as_f64()
@@ -73,7 +72,7 @@ pub fn format_row(r: &Value) -> String {
         _ => String::new(),
     };
     format!(
-        "{head} {status}  TTFB {}  tổng {}  {}→{} token{credit}{error}",
+        "{head} {status}  TTFB {}  total {}  {}→{} tokens{credit}{error}",
         seconds("ttfb"),
         seconds("latency"),
         tokens(&r["input_tokens"]),

@@ -4,8 +4,10 @@
 
 mod api;
 mod app;
+mod autostart;
 mod format;
 mod pages;
+mod prefs;
 mod theme;
 #[cfg(any(windows, target_os = "macos"))]
 mod tray;
@@ -17,6 +19,7 @@ use std::path::Path;
 
 fn main() -> eframe::Result {
     let dir = config::data_dir().unwrap_or_else(|_| std::env::temp_dir().join("tg-hydra"));
+    let hidden = std::env::args().any(|a| a == autostart::HIDDEN);
     // One window: a second start brings the first to the front.
     let _ = config::private_dir(&dir);
     let show = dir.join("app.show");
@@ -25,15 +28,23 @@ fn main() -> eframe::Result {
         .as_ref()
         .is_ok_and(|l| matches!(l.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
     {
-        let _ = std::fs::write(&show, "");
+        if !hidden {
+            let _ = std::fs::write(&show, "");
+        }
         return Ok(());
     }
-    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).unwrap_or_default();
+    // The Dock expects a margin around the picture; other systems fill the square.
+    let icon: &[u8] = if cfg!(target_os = "macos") {
+        include_bytes!("../assets/dock.png")
+    } else {
+        include_bytes!("../assets/icon.png")
+    };
+    let icon = eframe::icon_data::from_png_bytes(icon).unwrap_or_default();
     let viewport = egui::ViewportBuilder::default()
         .with_title("TG Hydra")
         .with_app_id("tg-hydra")
-        .with_inner_size([1120.0, 740.0])
-        .with_min_inner_size([820.0, 520.0])
+        .with_inner_size([1360.0, 840.0])
+        .with_min_inner_size([900.0, 560.0])
         .with_icon(icon);
     let options = eframe::NativeOptions {
         viewport,
@@ -46,7 +57,7 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             theme::install(&cc.egui_ctx);
             bring_back(cc.egui_ctx.clone(), &show);
-            Ok(Box::new(app::Hydra::new(dir, cc.egui_ctx.clone())))
+            Ok(Box::new(app::Hydra::new(dir, cc.egui_ctx.clone(), hidden)))
         }),
     )
 }

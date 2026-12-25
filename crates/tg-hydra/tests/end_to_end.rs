@@ -334,12 +334,13 @@ async fn ensure_starts_one_server_and_a_tool_call_comes_through() {
 
     let status = h.ok(&["status"]);
     assert!(
-        status.contains("đang chạy") && status.contains("thẳng tới Kiro"),
+        status.contains("running") && status.contains("straight to Kiro"),
         "{status}"
     );
-    assert!(h.ok(&["logs"]).contains("claude-sonnet-4.5"));
+    // Asked for 4.5, which is not enabled: the enabled model of the same family answers.
+    assert!(h.ok(&["logs"]).contains("claude-sonnet-5.5"));
     h.ok(&["stop"]);
-    assert!(h.ok(&["status"]).contains("đang tắt"));
+    assert!(h.ok(&["status"]).contains("off, starts"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -539,7 +540,7 @@ async fn setup_and_uninstall_leave_claude_settings_as_they_were() {
     h.ok(&["mode", "off"]);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
     h.ok(&["mode", "local"]);
-    assert!(h.ok(&["status"]).contains("đi qua tg-hydra"));
+    assert!(h.ok(&["status"]).contains("uses tg-hydra"));
     h.ok(&["uninstall"]);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
 }
@@ -587,7 +588,7 @@ async fn strangers_are_refused() {
     });
     let o = h.run(&["ensure"]);
     assert_eq!(o.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&o.stderr).contains("chương trình khác"));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("another program"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -596,7 +597,7 @@ async fn the_next_account_takes_over_when_the_first_is_out_of_credit() {
     h.ok(&["ensure"]);
     h.api("PUT", "/api/kiro", Some(json!({ "apiKey": EMPTY_KEY }))).await;
     let (status, text) = h.ask("one").await;
-    assert!(status == 402 && text.contains("hết credit"), "{status} {text}");
+    assert!(status == 402 && text.contains("out of credits"), "{status} {text}");
     // Kiro CLI is not logged in yet: said in the list, and passed over by requests.
     let out = h.ok(&["account", "add", "cli"]);
     assert!(out.contains("Kiro CLI") && out.contains("kiro-cli login"), "{out}");
@@ -618,7 +619,7 @@ async fn the_next_account_takes_over_when_the_first_is_out_of_credit() {
     h.ok(&["account", "off", "API key"]);
     let out = h.ok(&["status"]);
     assert!(
-        out.contains("1. Kiro CLI (Kiro CLI): sẵn sàng") && out.contains("2. API key (API key): đang tắt"),
+        out.contains("1. Kiro CLI (Kiro CLI): ready") && out.contains("2. API key (API key): off"),
         "{out}"
     );
     // Kept over a restart.
@@ -635,8 +636,11 @@ async fn the_next_account_takes_over_when_the_first_is_out_of_credit() {
 async fn claude_desktop_gets_its_key_from_a_command_that_starts_the_server() {
     let h = Hydra::new().await;
     h.ok(&["ensure"]);
-    let o = h.run(&["desktop", "on"]);
-    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("Chưa thấy Claude Desktop"));
+    // The program itself is looked for outside the home folder, where a test cannot hide it.
+    if !(cfg!(target_os = "macos") && std::path::Path::new("/Applications/Claude.app").is_dir()) {
+        let o = h.run(&["desktop", "on"]);
+        assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("Claude Desktop not found"));
+    }
     // The app's folder, as each system has it.
     let base = if cfg!(windows) {
         h.dir("local")
@@ -649,7 +653,7 @@ async fn claude_desktop_gets_its_key_from_a_command_that_starts_the_server() {
     let file = base.join("Claude/claude_desktop_config.json");
     let original = r#"{"mcpServers":{}}"#;
     std::fs::write(&file, original).unwrap();
-    assert!(h.ok(&["desktop", "on"]).contains("đi qua tg-hydra"));
+    assert!(h.ok(&["desktop", "on"]).contains("uses tg-hydra"));
     h.set_key().await;
 
     // What the app does at its start: read the configuration, run the helper, list models.
@@ -684,4 +688,69 @@ async fn claude_desktop_gets_its_key_from_a_command_that_starts_the_server() {
     h.ok(&["desktop", "off"]);
     assert_eq!(read(file), json!({ "mcpServers": {} }));
     assert!(!library.join(format!("{id}.json")).exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_window_does_not_keep_an_idle_server_up() {
+    let mut h = Hydra::new().await;
+    h.env.push(("TG_HYDRA_IDLE_MS", "700".into()));
+    let up = || async { h.http.get(h.url("/health")).send().await.is_ok() };
+    let follow = |query: &str| {
+        let url = h.url(&format!("/api/logs?tail=1{query}"));
+        h.http.get(url).bearer_auth(&h.config.key).send()
+    };
+    h.ok(&["ensure"]);
+    let viewer = follow("").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1700)).await;
+    assert!(up().await, "someone reads the log");
+    drop(viewer);
+    let _app = follow("&passive=1").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1700)).await;
+    assert!(!up().await, "the app in the background is not use");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn changing_the_port_is_all_or_nothing_and_does_not_cut_requests() {
+    let h = Hydra::new().await;
+    h.ok(&["setup"]);
+    h.set_key().await;
+    let free = || {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let change = |body: Value| {
+        h.http
+            .put(h.url("/api/port"))
+            .bearer_auth(&h.config.key)
+            .json(&body)
+            .send()
+    };
+    let saved = || Config::load(&h.dir("hydra")).unwrap().unwrap().port;
+    let settings = h.dir("claude").join("settings.json");
+    let base_url = || {
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+        v["env"]["ANTHROPIC_BASE_URL"].as_str().unwrap().to_owned()
+    };
+
+    let slow = tokio::spawn(h.message("slow").send());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let r = change(json!({ "port": free() })).await.unwrap();
+    assert_eq!(r.status(), 409, "a request is running");
+    slow.abort();
+    drop(slow);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Claude Code's settings cannot be edited: nothing may move.
+    let good = std::fs::read_to_string(&settings).unwrap();
+    let mut odd: Value = serde_json::from_str(&good).unwrap();
+    odd["hooks"] = json!("odd");
+    std::fs::write(&settings, odd.to_string()).unwrap();
+    let r = change(json!({ "port": free() })).await.unwrap();
+    assert_eq!(r.status(), 500);
+    assert_eq!((saved(), base_url()), (h.config.port, h.config.base_url()));
+    std::fs::write(&settings, good).unwrap();
+
+    let port = free();
+    assert_eq!(change(json!({ "port": port })).await.unwrap().status(), 200);
+    assert_eq!((saved(), base_url()), (port, format!("http://127.0.0.1:{port}")));
 }

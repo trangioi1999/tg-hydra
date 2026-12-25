@@ -133,13 +133,13 @@ fn ours(entry: &Value) -> bool {
 pub fn connect(places: &Places, dir: &Path, config: &Config, models: &[String], program: &Path) -> io::Result<()> {
     if !places.installed {
         return Err(io::Error::other(
-            "Chưa thấy Claude Desktop trên máy này. Cài rồi mở app một lần, sau đó thử lại.",
+            "Claude Desktop not found. Install it, open it once, then try again.",
         ));
     }
     let models = names(models);
     if models.is_empty() {
         return Err(io::Error::other(
-            "Claude Desktop chỉ nhận model Claude. Thêm ít nhất một model claude-… trong Cài đặt.",
+            "Claude Desktop only accepts Claude models. Add a claude-… model in Settings.",
         ));
     }
     let mut state = state(dir)?.unwrap_or_default();
@@ -178,7 +178,7 @@ pub fn connect(places: &Places, dir: &Path, config: &Config, models: &[String], 
             let entries = map.entry("entries").or_insert_with(|| json!([]));
             let entries = entries
                 .as_array_mut()
-                .ok_or_else(|| io::Error::other("_meta.json của Claude Desktop có dạng lạ."))?;
+                .ok_or_else(|| io::Error::other("Unexpected format in Claude Desktop's _meta.json."))?;
             entries.retain(|e| !ours(e));
             entries.push(json!({ "id": ID, "name": NAME }));
             Ok(())
@@ -391,13 +391,13 @@ mod tests {
         std::fs::write(c.temp.path().join(META), "{ broken").unwrap();
         assert!(c.connect(&["claude-sonnet-4.5"]).is_err());
         assert!(!c.exists(NORMAL) && !c.exists("hydra"));
-        assert!(c.connect(&["auto"]).unwrap_err().to_string().contains("model Claude"));
+        assert!(c.connect(&["auto"]).unwrap_err().to_string().contains("Claude models"));
         c.places.installed = false;
         assert!(
             c.connect(&["claude-sonnet-4.5"])
                 .unwrap_err()
                 .to_string()
-                .contains("Chưa thấy")
+                .contains("not found")
         );
     }
 
