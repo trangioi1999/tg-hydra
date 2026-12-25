@@ -92,6 +92,8 @@ struct Record {
     optimizations: Vec<String>,
     saved: i64,
     host: Option<String>,
+    /// The Kiro account that answered.
+    account: Option<String>,
     ttfb: Option<i64>,
     /// Session thread and identical-request queues, held until the answer is stored.
     held: Vec<Held>,
@@ -116,6 +118,7 @@ impl Record {
             optimizations: vec![],
             saved: 0,
             host: None,
+            account: None,
             ttfb: None,
             held: vec![],
             cache: None,
@@ -140,6 +143,12 @@ impl Record {
         let ms = lock(&self.run.trace).elapsed_ms();
         self.ttfb.get_or_insert(ms);
         self.trace(|t| t.end("upstream", if ok { "done" } else { "error" }, None));
+    }
+    /// Kiro's region, and so its address, depends on the account.
+    fn answered_by(&mut self, response: &reqwest::Response, account: String) {
+        self.host = Some(crate::routes::host_of(response.url().as_str()));
+        self.account = Some(account);
+        self.answered(true);
     }
     fn result(&mut self) -> &mut Completion {
         self.result.get_or_insert_default()
@@ -203,6 +212,7 @@ impl Record {
             ("optimizations", self.optimizations.join(",").into()),
             ("saved_tokens", self.saved.into()),
             ("upstream_host", self.host.clone().into()),
+            ("account", self.account.clone().into()),
             ("ttfb", self.ttfb.into()),
             ("steps", steps.into()),
         ];
@@ -621,9 +631,10 @@ async fn kiro(
     rec.result = Some(completion);
     rec.calling(app.kiro.host(s));
     let idle = Duration::from_secs(s.timeout_seconds as u64);
-    let response = timeout(idle, app.kiro.chat(&mut p.payload, s.kiro_auth, &link)).await;
-    let response = response.map_err(|_| silent("Kiro", s))??;
-    rec.answered(true);
+    let accounts = app.accounts().0;
+    let response = timeout(idle, app.kiro.chat(&mut p.payload, &accounts, &link)).await;
+    let (response, account) = response.map_err(|_| silent("Kiro", s))??;
+    rec.answered_by(&response, account);
     rec.sent = true;
     let mut f = Formatter::new(mode, &rec.id, &p.model);
     let mut headers = base_headers(rec);
@@ -832,9 +843,10 @@ async fn summarize(app: &Arc<App>, link: &Link<'_>, transcript: String) -> Optio
     let idle = Duration::from_secs(s.timeout_seconds as u64);
     let work = async {
         rec.calling(app.kiro.host(s));
-        let response = timeout(idle, app.kiro.chat(&mut payload, s.kiro_auth, link)).await;
-        let response = response.map_err(|_| silent("Kiro", s))??;
-        rec.answered(true);
+        let accounts = app.accounts().0;
+        let response = timeout(idle, app.kiro.chat(&mut payload, &accounts, link)).await;
+        let (response, account) = response.map_err(|_| silent("Kiro", s))??;
+        rec.answered_by(&response, account);
         rec.sent = true;
         let mut reader = KiroReader::new(response, link, idle);
         while reader.next(rec.result()).await?.is_some() {}

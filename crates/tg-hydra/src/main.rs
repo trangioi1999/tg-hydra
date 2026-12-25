@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use hydra_core::app::App;
 use hydra_core::config::{self, Config};
 use hydra_core::db::Db;
-use hydra_core::kiro::{Kiro, ide_token_file};
+use hydra_core::kiro::{Kiro, Places};
 use hydra_core::lifecycle::{self, Found, find};
 use hydra_core::{claude, secrets, server};
 use serde_json::{Value, json};
@@ -415,7 +415,7 @@ fn serve(dir: PathBuf) -> Outcome {
             Err(e) => return Err(format!("không mở được cổng {}: {e}", config.port).into()),
         };
         let store: Arc<dyn secrets::Secrets> = Arc::from(secrets::open(&dir));
-        let kiro = Kiro::new(store.clone(), ide_token_file()?);
+        let kiro = Kiro::new(store.clone(), Places::on_this_machine()?);
         let db = Db::open(&dir.join("hydra.db"))?;
         let app = App::new(dir, config, db, store, kiro)?;
         tracing::info!("tg-hydra {} on {}", server::VERSION, app.config.base_url());

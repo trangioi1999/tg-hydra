@@ -1,4 +1,5 @@
 //! State shared by all requests of one server.
+use crate::accounts::Accounts;
 use crate::cache::{Cache, Locks};
 use crate::config::Config;
 use crate::db::{Db, now_ms};
@@ -36,6 +37,7 @@ pub struct App {
     pub kiro: Kiro,
     pub settings: Mutex<Settings>,
     pub connections: Mutex<Connections>,
+    pub accounts: Mutex<Accounts>,
     pub running: Mutex<HashMap<String, Running>>,
     pub cache: Cache,
     pub locks: Locks,
@@ -58,6 +60,7 @@ impl App {
     pub fn new(dir: PathBuf, config: Config, db: Db, secrets: Arc<dyn Secrets>, kiro: Kiro) -> Result<Arc<App>> {
         let settings = db.settings()?;
         let connections = Connections::stored(db.kv("connections")?);
+        let accounts = Accounts::stored(db.kv("accounts")?, db.kv("settings")?);
         Ok(Arc::new(App {
             dir,
             config,
@@ -66,6 +69,7 @@ impl App {
             kiro,
             settings: Mutex::new(settings),
             connections: Mutex::new(connections),
+            accounts: Mutex::new(accounts),
             running: Default::default(),
             cache: Default::default(),
             locks: Default::default(),
@@ -92,6 +96,19 @@ impl App {
         self.db.set_kv("connections", &next.to_json())?;
         *current = next;
         lock(&self.clients).clear();
+        Ok(out)
+    }
+    pub fn accounts(&self) -> Accounts {
+        lock(&self.accounts).clone()
+    }
+    /// Changes the Kiro accounts and saves them; the next request uses the result.
+    pub fn change_accounts<T>(&self, f: impl FnOnce(&mut Accounts) -> Result<T>) -> Result<T> {
+        let mut current = lock(&self.accounts);
+        let mut next = current.clone();
+        let out = f(&mut next)?;
+        self.db.set_kv("accounts", &next.to_json())?;
+        *current = next;
+        self.kiro.wake();
         Ok(out)
     }
     /// The HTTP client for a way out, reused so connections stay open.

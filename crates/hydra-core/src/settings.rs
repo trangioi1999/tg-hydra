@@ -1,5 +1,4 @@
 use crate::error::{HttpError, Result, err};
-use crate::kiro::SignIn;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -11,8 +10,6 @@ use std::sync::LazyLock;
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct Settings {
     pub enabled: bool,
-    /// Kiro sign-in: "apiKey" or "ide" (the Kiro IDE's login on this machine).
-    pub kiro_auth: SignIn,
     pub api_region: String,
     /// Kiro API host: "q" (q.<region>.amazonaws.com) or "runtime" (runtime.<region>.kiro.dev).
     pub kiro_endpoint: String,
@@ -52,7 +49,6 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             enabled: true,
-            kiro_auth: SignIn::ApiKey,
             api_region: "us-east-1".into(),
             kiro_endpoint: "q".into(),
             kiro_version: "1.4.178".into(),
