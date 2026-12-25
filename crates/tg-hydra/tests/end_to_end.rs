@@ -309,7 +309,8 @@ async fn ensure_starts_one_server_and_a_tool_call_comes_through() {
     assert!(clock.elapsed() < Duration::from_millis(500), "{:?}", clock.elapsed());
     assert_eq!(pid(health().await), first);
     let log = std::fs::read_to_string(h.dir("hydra/server.log")).unwrap();
-    assert_eq!(log.matches("tg-hydra 0").count(), 1, "one server started: {log}");
+    let started = concat!("tg-hydra ", env!("CARGO_PKG_VERSION"), " on ");
+    assert_eq!(log.matches(started).count(), 1, "one server started: {log}");
 
     let (status, text) = h.ask("hello").await;
     assert_eq!((status, text.contains("credentials_missing")), (503, true), "{text}");
