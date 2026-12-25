@@ -269,6 +269,10 @@ pub fn install(dir: &Path, exe: &Path) -> io::Result<PathBuf> {
             .ok()
             .is_some_and(|a| std::fs::canonicalize(b).ok() == Some(a))
     };
+    // A server can outlive the file it was started from (a download that was moved).
+    if !exe.is_file() && target.is_file() {
+        return Ok(target);
+    }
     if same(exe, &target) || (target.is_file() && std::fs::read(exe)? == std::fs::read(&target)?) {
         return Ok(target);
     }
@@ -304,4 +308,23 @@ pub fn connect_claude(dir: &Path, config: &Config, models: &[String]) -> io::Res
     let program = install(dir, &std::env::current_exe()?)?;
     let command = crate::claude::hook_command(&program);
     crate::claude::connect(&crate::claude::settings_path()?, dir, config, models, &command)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_program_whose_file_was_moved_away_uses_the_installed_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("download");
+        std::fs::write(&exe, "program").unwrap();
+        let data = dir.path().join("hydra");
+        let installed = install(&data, &exe).unwrap();
+        std::fs::remove_file(&exe).unwrap();
+        assert_eq!(install(&data, &exe).unwrap(), installed);
+        // With no copy either there is nothing to go on with.
+        std::fs::remove_file(&installed).unwrap();
+        assert!(install(&data, &exe).is_err());
+    }
 }

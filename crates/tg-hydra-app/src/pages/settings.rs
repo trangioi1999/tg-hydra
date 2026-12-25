@@ -1,8 +1,7 @@
 use crate::api::{Api, Load};
 use crate::app::Hydra;
 use crate::format::{number, text};
-use crate::theme::palette;
-use crate::widgets::{Look, button, card, heading, input, muted, notice, row, scroll, segments, status, switch, title};
+use crate::widgets::{Look, button, card, heading, muted, notice, row, scroll, segments, switch, title};
 use eframe::egui::{self, ComboBox, DragValue, ThemePreference, Ui};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -10,12 +9,12 @@ use std::path::Path;
 #[derive(Default)]
 pub struct SettingsPage {
     load: Load,
-    kiro: Load,
+    pub kiro: Load,
+    pub form: Option<super::accounts::Form>,
     /// What the server has, and what is on screen.
     saved: Value,
     draft: Value,
     models: String,
-    key: String,
     busy: bool,
 }
 
@@ -107,7 +106,6 @@ fn model(ui: &mut Ui, draft: &mut Value, key: &str, none: Option<&str>) {
 impl Hydra {
     pub fn page_settings(&mut self, ui: &mut Ui, api: &Api) {
         let data = self.settings.load.show(api, "/api/settings");
-        let kiro = self.settings.kiro.show(api, "/api/kiro");
         if let Some(d) = &data
             && !self.settings.changed()
             && self.settings.saved != d["settings"]
@@ -134,7 +132,7 @@ impl Hydra {
         let Some(data) = data else { return };
         scroll().show(ui, |ui| {
             ui.set_max_width(820.0);
-            self.sign_in(ui, kiro.as_deref());
+            self.accounts(ui, api);
             ui.add_space(12.0);
             let s = &mut self.settings;
             let d = &mut s.draft;
@@ -166,7 +164,7 @@ impl Hydra {
                 row(
                     ui,
                     "Model",
-                    "Mỗi dòng một model Kiro mà Claude Code được chọn.",
+                    "Mỗi dòng một model Kiro mà Claude được chọn.",
                     |ui| {
                         let edit = egui::TextEdit::multiline(&mut s.models)
                             .font(crate::theme::mono(12.5))
@@ -326,95 +324,6 @@ impl Hydra {
                     app.overview.refresh_usage();
                     app.say("Đã lưu.", false);
                 }
-                Err(e) => app.say(e, true),
-            }
-        });
-    }
-
-    fn sign_in(&mut self, ui: &mut Ui, kiro: Option<&Value>) {
-        let p = palette(ui);
-        let mut act: Option<&str> = None;
-        card(ui, |ui| {
-            heading(ui, "Đăng nhập Kiro");
-            ui.add_space(6.0);
-            let s = &mut self.settings;
-            let ide = s.draft["kiroAuth"] == "ide";
-            row(ui, "Cách đăng nhập", "", |ui| {
-                choice(
-                    ui,
-                    &mut s.draft,
-                    "kiroAuth",
-                    &[("apiKey", "API key"), ("ide", "Kiro IDE")],
-                );
-            });
-            let Some(k) = kiro else { return };
-            if ide {
-                let note = "Dùng đăng nhập của Kiro IDE trên máy này. tg-hydra chỉ đọc tệp đăng nhập.";
-                row(ui, "Kiro IDE", note, |ui| {
-                    if k["ideFound"] == true {
-                        status(ui, p.good, "Đã tìm thấy");
-                    } else {
-                        status(ui, p.bad, "Chưa đăng nhập trong Kiro IDE");
-                    }
-                });
-            } else {
-                let saved = text(k, "keySource");
-                let note = match saved {
-                    "env" => format!("Đang dùng key {} từ biến KIRO_API_KEY.", text(k, "keyHint")),
-                    "" => "Tạo key trong trang tài khoản Kiro rồi dán vào đây. Key nằm trong Keychain của máy.".into(),
-                    _ => format!("Đã lưu key {} trong Keychain của máy.", text(k, "keyHint")),
-                };
-                row(ui, "API key", &note, |ui| {
-                    if saved == "keychain" && button(ui, "Xoá key", Look::Danger).clicked() {
-                        act = Some("remove");
-                    }
-                    ui.add_enabled_ui(!s.key.trim().is_empty(), |ui| {
-                        if button(ui, "Lưu key", Look::Primary).clicked() {
-                            act = Some("save");
-                        }
-                    });
-                    input(ui, &mut s.key, "Dán key mới", 170.0, true);
-                });
-            }
-            if let Some(problem) = k["problem"]
-                .as_str()
-                .filter(|_| s.draft["kiroAuth"] == s.saved["kiroAuth"])
-            {
-                notice(ui, problem, true);
-            } else if button(ui, "Kiểm tra đăng nhập", Look::Normal)
-                .on_hover_text("Xem gói và credit, không tốn credit")
-                .clicked()
-            {
-                act = Some("test");
-            }
-        });
-        let key = match act {
-            Some("save") => std::mem::take(&mut self.settings.key).trim().to_owned(),
-            Some("remove") => String::new(),
-            Some(_) => {
-                self.run("GET", "/api/usage", None, |app, r| match r {
-                    Ok(v) => {
-                        app.overview.refresh_usage();
-                        app.say(
-                            format!(
-                                "Kiro nhận đăng nhập này. Gói {}.",
-                                v["plan"].as_str().unwrap_or("không rõ")
-                            ),
-                            false,
-                        );
-                    }
-                    Err(e) => app.say(e, true),
-                });
-                return;
-            }
-            None => return,
-        };
-        let removed = key.is_empty();
-        self.run("PUT", "/api/kiro", Some(json!({ "apiKey": key })), move |app, r| {
-            app.settings.kiro.refresh();
-            app.overview.refresh_usage();
-            match r {
-                Ok(_) => app.say(if removed { "Đã xoá key." } else { "Đã lưu key." }, false),
                 Err(e) => app.say(e, true),
             }
         });
