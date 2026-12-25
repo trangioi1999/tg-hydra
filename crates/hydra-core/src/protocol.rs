@@ -13,6 +13,8 @@ const MAX_TOOL_DESCRIPTION: usize = 10_000;
 const MAX_STOP_SEQUENCES: usize = 16;
 const FLATTENED_CHARS: usize = 4000;
 pub const EMPTY: &str = "(empty)";
+/// What one image costs in the estimates, whatever its file size (Claude: about 1600).
+pub const IMAGE_TOKENS: i64 = 1600;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApiMode {
@@ -43,6 +45,35 @@ pub fn to_json(v: &impl Serialize) -> String {
 /// Estimated tokens: UTF-8 bytes / 4, rounded up. A heuristic, not Claude's tokenizer.
 pub fn estimate_tokens(text: &str) -> i64 {
     text.len().div_ceil(4) as i64
+}
+/// Estimated tokens of a JSON value; images count as images, not as base64 text.
+pub fn estimate_value(v: &Value) -> i64 {
+    fn images(v: &Value, bytes: &mut usize, count: &mut i64) {
+        match v {
+            Value::Array(a) => a.iter().for_each(|v| images(v, bytes, count)),
+            Value::Object(o) => {
+                let source = o.get("source").unwrap_or(&Value::Null);
+                // Kiro's form, Claude's form, OpenAI's form.
+                let found = get_str(source, "bytes")
+                    .or(get_str(source, "data").filter(|_| get_str(source, "type") == Some("base64")))
+                    .or(v
+                        .pointer("/image_url/url")
+                        .and_then(Value::as_str)
+                        .filter(|u| u.starts_with("data:")));
+                match found {
+                    Some(s) => {
+                        *bytes += s.len();
+                        *count += 1;
+                    }
+                    None => o.values().for_each(|v| images(v, bytes, count)),
+                }
+            }
+            _ => {}
+        }
+    }
+    let (mut bytes, mut count) = (0, 0);
+    images(v, &mut bytes, &mut count);
+    to_json(v).len().saturating_sub(bytes).div_ceil(4) as i64 + count * IMAGE_TOKENS
 }
 pub fn chars(text: &str) -> usize {
     text.chars().count()
@@ -96,10 +127,11 @@ pub fn kiro_tool_name(name: &str) -> String {
     }
 }
 
-/// `claude-sonnet-4-5-20250929` → `claude-sonnet-4.5`.
+/// `claude-sonnet-4-5-20250929` → `claude-sonnet-4.5`; Claude Code's `[1m]` is left out.
 pub fn model_id(model: &str) -> String {
     static DATE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"-\d{8}$").unwrap());
     static MINOR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(claude-(?:sonnet|haiku|opus)-\d+)-(\d+)$").unwrap());
+    let model = model.strip_suffix("[1m]").unwrap_or(model);
     MINOR.replace(&DATE.replace(model, ""), "$1.$2").into_owned()
 }
 
@@ -198,7 +230,7 @@ impl Prepared {
     /// Rebuild payload and size estimate after `conversation` changed.
     pub fn rebuild(&mut self) {
         self.payload = build_payload(&self.conversation);
-        self.estimated_input = estimate_tokens(&to_json(&self.payload));
+        self.estimated_input = estimate_value(&self.payload);
     }
 }
 
@@ -217,8 +249,68 @@ fn text_content(content: Option<&Value>) -> Result<String> {
         _ => invalid("Content must be text or text blocks."),
     }
 }
-/// Tool result text; images/documents (e.g. Read on a PNG) become a note, Kiro takes text only.
-fn result_content(content: Option<&Value>) -> Result<String> {
+/// An image or file in a message, as Kiro can take it.
+enum Attachment {
+    Image(Value),
+    /// The text of a file, or a note about what was left out. Never an error: the client
+    /// sends the same history again on every turn, so one bad block would end the session.
+    Text(String),
+}
+/// None when the block is neither, or malformed.
+fn attachment(block: &Value) -> Option<Attachment> {
+    let left_out = |what: &str| Some(Attachment::Text(format!("[image omitted: {what}]")));
+    let image = |media: &str, data: &str| {
+        let format = media.strip_prefix("image/").unwrap_or(media).to_ascii_lowercase();
+        let format = if format == "jpg" { "jpeg" } else { &format };
+        if data.is_empty() || !["png", "jpeg", "gif", "webp"].contains(&format) {
+            return left_out("Kiro takes PNG, JPEG, GIF and WebP only");
+        }
+        Some(Attachment::Image(
+            json!({ "format": format, "source": { "bytes": data } }),
+        ))
+    };
+    let data_link = |url: &str| -> Option<Attachment> {
+        match url.strip_prefix("data:").and_then(|u| u.split_once(";base64,")) {
+            Some((media, data)) => image(media, data),
+            None => left_out("Kiro cannot open links to images"),
+        }
+    };
+    if get_str(block, "type") == Some("image_url") {
+        return data_link(block.pointer("/image_url/url")?.as_str()?);
+    }
+    let source = block.get("source")?;
+    let kind = get_str(source, "type")?;
+    match get_str(block, "type")? {
+        "image" => match kind {
+            "base64" => {
+                let data = get_str(source, "data")?;
+                if data.starts_with("data:") {
+                    return data_link(data);
+                }
+                image(get_str(source, "media_type")?, data)
+            }
+            _ => left_out("Kiro cannot open links to images"),
+        },
+        "document" => {
+            let title = get_str(block, "title").map(|t| format!(" {t}")).unwrap_or_default();
+            Some(Attachment::Text(match (kind, get_str(source, "data")) {
+                ("text", Some(text)) => format!("[document{title}]\n{text}"),
+                _ => format!("[document omitted{title}: Kiro takes text and images only]"),
+            }))
+        }
+        _ => None,
+    }
+}
+fn add_line(content: &mut String, text: &str) {
+    if !content.is_empty() {
+        content.push('\n');
+    }
+    content.push_str(text);
+}
+
+/// Tool result text. Its images (a screenshot, Read on a PNG) go to `images`: Kiro takes
+/// them next to the results, not inside. Anything else becomes a note.
+fn result_content(content: Option<&Value>, images: &mut Vec<Value>) -> Result<String> {
     let Some(Value::Array(blocks)) = content else {
         return text_content(content);
     };
@@ -226,7 +318,14 @@ fn result_content(content: Option<&Value>) -> Result<String> {
         .iter()
         .map(|b| match (get_str(b, "type"), get_str(b, "text")) {
             (Some("text"), Some(t)) => Ok(t.to_owned()),
-            (Some(kind), _) => Ok(format!("[{kind} omitted: the Kiro route accepts text only]")),
+            (Some(kind), _) => Ok(match attachment(b) {
+                Some(Attachment::Image(i)) => {
+                    images.push(i);
+                    "[image attached to this message]".into()
+                }
+                Some(Attachment::Text(t)) => t,
+                None => format!("[{kind} omitted: the Kiro route accepts text only]"),
+            }),
             _ => invalid("Invalid tool result content."),
         })
         .collect::<Result<Vec<_>>>()
@@ -409,6 +508,7 @@ pub fn prepare(body: &Value, mode: ApiMode, settings: &Settings) -> Result<Prepa
         let mut content = String::new();
         let mut uses: Vec<Value> = Vec::new();
         let mut results: Vec<Value> = Vec::new();
+        let mut images: Vec<Value> = Vec::new();
         if role == "tool" {
             let (true, Some(id)) = (openai, get_str(message, "tool_call_id")) else {
                 return invalid("Invalid tool result.");
@@ -422,12 +522,7 @@ pub fn prepare(body: &Value, mode: ApiMode, settings: &Settings) -> Result<Prepa
         } else if let (false, Some(Value::Array(blocks))) = (openai, raw) {
             for block in blocks {
                 match get_str(block, "type") {
-                    Some("text") => {
-                        if !content.is_empty() {
-                            content.push('\n');
-                        }
-                        content += &text_content(block.get("text"))?;
-                    }
+                    Some("text") => add_line(&mut content, &text_content(block.get("text"))?),
                     // Reasoning from an earlier model: Kiro has no field for it and the
                     // answer text already carries the outcome.
                     Some("thinking" | "redacted_thinking") => {}
@@ -448,13 +543,27 @@ pub fn prepare(body: &Value, mode: ApiMode, settings: &Settings) -> Result<Prepa
                         let failed = block.get("is_error").and_then(Value::as_bool) == Some(true);
                         results.push(json!({
                             "toolUseId": id,
-                            "content": [{ "text": or(result_content(block.get("content"))?, "(empty result)") }],
+                            "content": [{ "text": or(result_content(block.get("content"), &mut images)?, "(empty result)") }],
                             "status": if failed { "error" } else { "success" },
                         }));
                     }
-                    _ => {
-                        return invalid("Unsupported content block. This version supports text and tool calls.");
-                    }
+                    _ => match attachment(block).filter(|_| role == "user") {
+                        Some(Attachment::Image(i)) => images.push(i),
+                        Some(Attachment::Text(t)) => add_line(&mut content, &t),
+                        None => {
+                            return invalid(
+                                "Unsupported content block. This version supports text, images and tool calls.",
+                            );
+                        }
+                    },
+                }
+            }
+        } else if let (true, "user", Some(Value::Array(parts))) = (openai, role, raw) {
+            for part in parts {
+                match attachment(part) {
+                    Some(Attachment::Image(i)) => images.push(i),
+                    Some(Attachment::Text(t)) => add_line(&mut content, &t),
+                    None => add_line(&mut content, &text_content(Some(&json!([part])))?),
                 }
             }
         } else {
@@ -486,6 +595,14 @@ pub fn prepare(body: &Value, mode: ApiMode, settings: &Settings) -> Result<Prepa
                 .collect::<Result<_>>()?;
         }
         push_turn(&mut history, role == "user", or(content, EMPTY), uses, results, &model);
+        if !images.is_empty()
+            && let Some(user) = history.last_mut().and_then(|t| t.get_mut("userInputMessage"))
+        {
+            match user.get_mut("images").and_then(Value::as_array_mut) {
+                Some(list) => list.extend(images),
+                None => user["images"] = Value::Array(images),
+            }
+        }
     }
     if history.is_empty() {
         return invalid("At least one user message is required.");
@@ -672,5 +789,132 @@ pub fn drop_results(user: &mut Value) {
         if context.is_empty() {
             map.shift_remove("userInputMessageContext");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PNG: &str = "iVBORw0KGgo=";
+    fn image(data: &str) -> Value {
+        json!({ "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": data } })
+    }
+    fn prepared(mode: ApiMode, messages: Value) -> Prepared {
+        let body = json!({ "model": "claude-sonnet-4-5", "messages": messages,
+            "tools": if mode == ApiMode::Anthropic { json!([{ "name": "Shot", "input_schema": { "type": "object" } }]) } else { json!([]) } });
+        prepare(&body, mode, &Settings::default()).unwrap()
+    }
+    fn current(p: &Prepared) -> &Value {
+        &p.payload["conversationState"]["currentMessage"]["userInputMessage"]
+    }
+
+    #[test]
+    fn a_pasted_image_goes_to_kiro_and_stays_in_the_history() {
+        let sent = json!([{ "format": "png", "source": { "bytes": PNG } }]);
+        let first = json!({ "role": "user", "content": [image(PNG), { "type": "text", "text": "what is this?" }] });
+        let p = prepared(ApiMode::Anthropic, json!([first]));
+        assert_eq!(current(&p)["images"], sent);
+        assert_eq!(current(&p)["content"], "what is this?");
+        let p = prepared(
+            ApiMode::Anthropic,
+            json!([first, { "role": "assistant", "content": "a cat" }, { "role": "user", "content": "sure?" }]),
+        );
+        let state = &p.payload["conversationState"];
+        assert_eq!(state["history"][0]["userInputMessage"]["images"], sent);
+        assert!(current(&p).get("images").is_none());
+    }
+
+    #[test]
+    fn images_of_messages_joined_into_one_turn_are_all_kept() {
+        let p = prepared(
+            ApiMode::Anthropic,
+            json!([{ "role": "user", "content": [image("QQ==")] }, { "role": "user", "content": [image("Qg==")] }]),
+        );
+        let data: Vec<_> = list(current(&p), "images")
+            .iter()
+            .map(|i| &i["source"]["bytes"])
+            .collect();
+        assert_eq!(data, ["QQ==", "Qg=="]);
+    }
+
+    #[test]
+    fn a_screenshot_from_a_tool_is_attached_next_to_its_result() {
+        let p = prepared(
+            ApiMode::Anthropic,
+            json!([{ "role": "user", "content": "look" },
+                { "role": "assistant", "content": [{ "type": "tool_use", "id": "t1", "name": "Shot", "input": {} }] },
+                { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "t1", "content": [image(PNG)] }] }]),
+        );
+        assert_eq!(current(&p)["images"][0]["source"]["bytes"], PNG);
+        assert_eq!(
+            result_text(&current(&p)["userInputMessageContext"]["toolResults"][0]),
+            "[image attached to this message]"
+        );
+    }
+
+    #[test]
+    fn what_kiro_cannot_take_becomes_a_note_instead_of_an_error() {
+        let source = |v: Value| json!({ "type": "image", "source": v });
+        for (block, note) in [
+            (
+                source(json!({ "type": "url", "url": "https://x.vn/a.png" })),
+                "[image omitted",
+            ),
+            (
+                source(json!({ "type": "base64", "media_type": "image/tiff", "data": PNG })),
+                "[image omitted",
+            ),
+            (
+                json!({ "type": "document", "source": { "type": "base64", "media_type": "application/pdf", "data": PNG } }),
+                "[document omitted",
+            ),
+            (
+                json!({ "type": "document", "title": "a.txt", "source": { "type": "text", "media_type": "text/plain", "data": "hello" } }),
+                "[document a.txt]\nhello",
+            ),
+        ] {
+            let p = prepared(ApiMode::Anthropic, json!([{ "role": "user", "content": [block] }]));
+            let content = get_str(current(&p), "content").unwrap();
+            assert!(content.starts_with(note), "{content}");
+            assert!(current(&p).get("images").is_none());
+        }
+    }
+
+    #[test]
+    fn openai_clients_send_images_as_data_links() {
+        let link = |url: &str| json!({ "type": "image_url", "image_url": { "url": url } });
+        let p = prepared(
+            ApiMode::OpenAi,
+            json!([{ "role": "user", "content": [{ "type": "text", "text": "hi" }, link("data:image/jpeg;base64,QQ=="), link("https://x.vn/a.png")] }]),
+        );
+        assert_eq!(
+            current(&p)["images"],
+            json!([{ "format": "jpeg", "source": { "bytes": "QQ==" } }])
+        );
+        assert!(
+            get_str(current(&p), "content")
+                .unwrap()
+                .starts_with("hi\n[image omitted")
+        );
+    }
+
+    #[test]
+    fn an_image_counts_as_an_image_not_as_a_megabyte_of_text() {
+        let big = "A".repeat(4_000_000);
+        let p = prepared(
+            ApiMode::Anthropic,
+            json!([{ "role": "user", "content": [image(&big)] }]),
+        );
+        assert!(
+            (IMAGE_TOKENS..IMAGE_TOKENS + 200).contains(&p.estimated_input),
+            "{}",
+            p.estimated_input
+        );
+    }
+
+    #[test]
+    fn a_context_size_suffix_is_not_part_of_the_model() {
+        assert_eq!(model_id("claude-opus-4-7[1m]"), "claude-opus-4.7");
     }
 }

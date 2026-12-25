@@ -1,8 +1,8 @@
 //! Context trimming for Kiro. Every Kiro turn resends the whole conversation and Kiro has
 //! no prompt caching, so old tool output is paid for again on every turn.
 use crate::protocol::{
-    Conversation, EMPTY, assistant_of, build_payload, chars, clip, drop_results, estimate_tokens, get_str, head,
-    result_text, tail, to_json, tool_results, tool_uses, user_of,
+    Conversation, EMPTY, assistant_of, build_payload, chars, clip, drop_results, estimate_tokens, estimate_value,
+    get_str, head, list, result_text, tail, to_json, tool_results, tool_uses, user_of,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -30,7 +30,7 @@ pub struct ClearOptions {
 }
 
 pub fn conversation_tokens(c: &Conversation) -> i64 {
-    estimate_tokens(&to_json(&build_payload(c)))
+    estimate_value(&build_payload(c))
 }
 
 fn shrink(v: &Value) -> Value {
@@ -64,9 +64,23 @@ pub fn clear_tool_results(c: &mut Conversation, o: ClearOptions) -> (usize, i64)
     let mut cleared = 0;
     let last = c.turns.len().saturating_sub(1);
     for turn in &mut c.turns[..last] {
+        // A tool's images lie next to its results and go when none of those is kept.
+        if !images(turn).is_empty() && !tool_results(turn).is_empty() && !tool_results(turn).iter().any(kept) {
+            if let Some(user) = turn["userInputMessage"].as_object_mut() {
+                user.shift_remove("images");
+            }
+            if let Some(Value::Array(results)) =
+                turn.pointer_mut("/userInputMessage/userInputMessageContext/toolResults")
+            {
+                for r in results {
+                    r["content"] = json!([{ "text": CLEARED_RESULT }]);
+                    cleared += 1;
+                }
+            }
+        }
         if let Some(Value::Array(results)) = turn.pointer_mut("/userInputMessage/userInputMessageContext/toolResults") {
             for r in results {
-                if !kept(r) && chars(&result_text(r)) > MIN_RESULT_CHARS {
+                if !kept(r) && result_text(r) != CLEARED_RESULT && chars(&result_text(r)) > MIN_RESULT_CHARS {
                     r["content"] = json!([{ "text": CLEARED_RESULT }]);
                     cleared += 1;
                 }
@@ -80,6 +94,10 @@ pub fn clear_tool_results(c: &mut Conversation, o: ClearOptions) -> (usize, i64)
         }
     }
     (cleared, (before - conversation_tokens(c)).max(0))
+}
+
+fn images(turn: &Value) -> &[Value] {
+    user_of(turn).map_or(&[], |u| list(u, "images"))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -125,7 +143,7 @@ pub fn thread_key(agent: Option<&str>, c: &Conversation) -> Option<String> {
 }
 
 fn turn_tokens(turn: &Value) -> i64 {
-    estimate_tokens(&to_json(turn))
+    estimate_value(turn)
 }
 pub fn history_tokens(turns: &[Value]) -> i64 {
     turns[..turns.len().saturating_sub(1)].iter().map(turn_tokens).sum()
@@ -217,6 +235,11 @@ pub fn render_transcript(turns: &[Value], previous: &str) -> String {
             let who = if user_of(turn).is_some() { "User" } else { "Assistant" };
             lines.push(format!("{who}: {c}"));
         }
+        match images(turn).len() {
+            0 => {}
+            1 => lines.push("User attached 1 image".into()),
+            n => lines.push(format!("User attached {n} images")),
+        }
         for u in tool_uses(turn) {
             let (name, id) = (
                 get_str(u, "name").unwrap_or_default(),
@@ -267,6 +290,7 @@ pub fn apply_summary(turns: &[Value], cut: usize, summary: &str) -> Vec<Value> {
         let mut user = turns.iter().find_map(user_of).cloned().unwrap_or(json!({}));
         user["content"] = json!(intro);
         drop_results(&mut user);
+        user.as_object_mut().map(|u| u.shift_remove("images"));
         kept.insert(0, json!({ "userInputMessage": user }));
         return kept;
     }
@@ -314,6 +338,7 @@ pub struct ContextBreakdown {
 
 pub fn context_breakdown(c: &Conversation) -> ContextBreakdown {
     let text = |m: Option<&Value>| estimate_tokens(m.and_then(|m| get_str(m, "content")).unwrap_or_default());
+    let pictures = |t: &Value| images(t).len() as i64 * crate::protocol::IMAGE_TOKENS;
     let size = |list: &[Value]| {
         if list.is_empty() {
             0
@@ -327,9 +352,9 @@ pub fn context_breakdown(c: &Conversation) -> ContextBreakdown {
         ..Default::default()
     };
     if let Some((current, earlier)) = c.turns.split_last() {
-        b.current = text(user_of(current)) + size(tool_results(current));
+        b.current = text(user_of(current)) + size(tool_results(current)) + pictures(current);
         for turn in earlier {
-            b.messages += text(user_of(turn).or(assistant_of(turn)));
+            b.messages += text(user_of(turn).or(assistant_of(turn))) + pictures(turn);
             b.tool_results += size(tool_results(turn));
             b.tool_inputs += size(tool_uses(turn));
         }
@@ -393,5 +418,45 @@ mod tests {
     #[test]
     fn short_conversations_are_not_worth_a_summary() {
         assert_eq!(choose_cut(&one_prompt(2), 100, 0), 0);
+    }
+
+    fn with_image(turn: &mut Value) {
+        turn["userInputMessage"]["images"] = json!([{ "format": "png", "source": { "bytes": "A".repeat(100_000) } }]);
+    }
+
+    #[test]
+    fn old_screenshots_are_cleared_with_their_results() {
+        let mut turns = one_prompt(6);
+        for turn in turns.iter_mut().skip(2).step_by(2) {
+            with_image(turn);
+        }
+        let mut c = Conversation {
+            turns,
+            ..Default::default()
+        };
+        let options = ClearOptions {
+            trigger_tokens: 1000,
+            keep_tool_uses: 2,
+            clear_inputs: false,
+        };
+        clear_tool_results(&mut c, options);
+        let left: Vec<bool> = c
+            .turns
+            .iter()
+            .skip(2)
+            .step_by(2)
+            .map(|t| user_of(t).unwrap().get("images").is_some())
+            .collect();
+        assert_eq!(left, [false, false, false, false, true, true]);
+    }
+
+    #[test]
+    fn a_summary_does_not_carry_the_first_prompts_image_but_says_there_was_one() {
+        let mut turns = one_prompt(10);
+        with_image(&mut turns[0]);
+        let cut = choose_cut(&turns, 3000, 0);
+        let out = apply_summary(&turns, cut, "SUMMARY");
+        assert!(user_of(&out[0]).unwrap().get("images").is_none());
+        assert!(render_transcript(&turns[..1], "").contains("User attached 1 image"));
     }
 }
