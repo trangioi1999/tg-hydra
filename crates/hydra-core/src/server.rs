@@ -145,6 +145,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/connections/gateways", post(save_gateway))
         .route("/api/connections/gateways/{id}", axum::routing::delete(delete_gateway))
         .route("/api/connections/test", post(test_connection))
+        .route("/api/desktop", get(desktop).put(use_desktop))
         .route("/api/shutdown", post(shutdown))
         .fallback(any(|| async { missing("Không có địa chỉ này.") }))
         .layer(middleware::from_fn_with_state(app.clone(), guard))
@@ -173,6 +174,12 @@ pub async fn run(app: Arc<App>, listener: TcpListener) -> std::io::Result<()> {
                 }
             }
             let limit = test.unwrap_or(keeper.settings().idle_shutdown_minutes * 60_000);
+            // Claude Desktop starts the server only when it asks for the key again.
+            let limit = if test.is_none() && limit > 0 && crate::desktop::wanted(&keeper.dir) {
+                limit.max(crate::desktop::MIN_IDLE_MS)
+            } else {
+                limit
+            };
             if limit > 0 && keeper.idle_for(limit) {
                 tracing::info!("idle, stopping");
                 keeper.shutdown.cancel();
@@ -460,7 +467,14 @@ async fn save_settings(State(app): Shared, request: Request) -> Result<Response>
     let s = Settings::validate(body(request).await?)?;
     app.db.save_settings(&s)?;
     let old = std::mem::replace(&mut *lock(&app.settings), s.clone());
-    // Claude Code's model names follow the model list.
+    // The model names of Claude Desktop and Claude Code follow the model list.
+    if old.models != s.models && crate::desktop::wanted(&app.dir) {
+        let app = app.clone();
+        blocking(move || {
+            crate::lifecycle::connect_desktop(&app.dir, &app.config, &app.settings().models).map_err(desktop_error)
+        })
+        .await?;
+    }
     if old.models != s.models && crate::claude::connected(&app.dir, &app.config) {
         let app = app.clone();
         blocking(move || {
@@ -476,6 +490,35 @@ fn claude_error(e: std::io::Error) -> HttpError {
         "claude_settings",
         format!("Không sửa được cài đặt của Claude Code: {e}"),
     )
+}
+
+fn desktop_error(e: std::io::Error) -> HttpError {
+    err(500, "claude_desktop", e.to_string())
+}
+
+async fn desktop(State(app): Shared) -> Result<Response> {
+    let status = blocking(move || {
+        let places = crate::desktop::Places::on_this_machine().map_err(desktop_error)?;
+        Ok(crate::desktop::status(&places, &app.dir))
+    });
+    ok(status.await?)
+}
+/// `{"on": true | false}`. The app reads its configuration when it starts.
+async fn use_desktop(State(app): Shared, request: Request) -> Result<Response> {
+    let v = body(request).await?;
+    let on = v.get("on").and_then(Value::as_bool);
+    let on = on.ok_or_else(|| err(400, "invalid_request", "Cần on là true hoặc false."))?;
+    let app2 = app.clone();
+    blocking(move || {
+        if on {
+            crate::lifecycle::connect_desktop(&app2.dir, &app2.config, &app2.settings().models)
+        } else {
+            crate::desktop::disconnect(&app2.dir).map(drop)
+        }
+        .map_err(desktop_error)
+    })
+    .await?;
+    desktop(State(app)).await
 }
 
 async fn kiro(State(app): Shared) -> Result<Response> {

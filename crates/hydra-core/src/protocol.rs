@@ -130,7 +130,8 @@ pub fn kiro_tool_name(name: &str) -> String {
 /// `claude-sonnet-4-5-20250929` → `claude-sonnet-4.5`; Claude Code's `[1m]` is left out.
 pub fn model_id(model: &str) -> String {
     static DATE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"-\d{8}$").unwrap());
-    static MINOR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(claude-(?:sonnet|haiku|opus)-\d+)-(\d+)$").unwrap());
+    static MINOR: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(claude-(?:sonnet|haiku|opus|fable)-\d+)-(\d+)$").unwrap());
     let model = model.strip_suffix("[1m]").unwrap_or(model);
     MINOR.replace(&DATE.replace(model, ""), "$1.$2").into_owned()
 }

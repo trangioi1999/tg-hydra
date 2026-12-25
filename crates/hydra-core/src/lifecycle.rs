@@ -292,6 +292,13 @@ pub fn install(dir: &Path, exe: &Path) -> io::Result<PathBuf> {
     Ok(target)
 }
 
+/// Gives Claude Desktop a configuration that uses this server.
+pub fn connect_desktop(dir: &Path, config: &Config, models: &[String]) -> io::Result<()> {
+    let program = install(dir, &std::env::current_exe()?)?;
+    let places = crate::desktop::Places::on_this_machine()?;
+    crate::desktop::connect(&places, dir, config, models, &program)
+}
+
 /// Points Claude Code at this server and adds the hooks that start it.
 pub fn connect_claude(dir: &Path, config: &Config, models: &[String]) -> io::Result<bool> {
     let program = install(dir, &std::env::current_exe()?)?;

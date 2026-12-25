@@ -7,6 +7,7 @@ pub mod clients;
 pub mod config;
 pub mod context;
 pub mod db;
+pub mod desktop;
 pub mod error;
 pub mod format;
 pub mod kiro;

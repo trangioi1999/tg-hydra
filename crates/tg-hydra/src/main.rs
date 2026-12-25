@@ -7,7 +7,7 @@ use hydra_core::config::{self, Config};
 use hydra_core::db::Db;
 use hydra_core::kiro::{Kiro, Places};
 use hydra_core::lifecycle::{self, Found, find};
-use hydra_core::{claude, secrets, server};
+use hydra_core::{claude, desktop, secrets, server};
 use serde_json::{Value, json};
 use std::error::Error;
 use std::io::{IsTerminal, Read};
@@ -53,6 +53,19 @@ enum Cmd {
     Status,
     /// Xem log các yêu cầu
     Logs(logs::Args),
+    /// Xem hoặc đổi danh sách tài khoản Kiro
+    Account {
+        #[command(subcommand)]
+        command: Option<Account>,
+    },
+    /// Nối Claude Desktop vào tg-hydra
+    Desktop {
+        /// Bỏ trống để xem trạng thái
+        switch: Option<Switch>,
+    },
+    /// Bật server rồi in khoá của máy này (Claude Desktop tự gọi lệnh này)
+    #[command(name = desktop::KEY_COMMAND, hide = true)]
+    DesktopKey,
     /// API key của Kiro
     Key {
         #[command(subcommand)]
@@ -68,6 +81,39 @@ enum Cmd {
     Open,
     #[command(hide = true)]
     Serve,
+}
+
+#[derive(Subcommand)]
+enum Account {
+    /// Thêm tài khoản vào cuối danh sách
+    Add {
+        kind: Kind,
+        /// Tên để phân biệt các tài khoản
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Dùng tài khoản này trước
+    First { name: String },
+    /// Dùng lại tài khoản đã tắt
+    On { name: String },
+    /// Không dùng tài khoản này, nhưng giữ trong danh sách
+    Off { name: String },
+    /// Xoá tài khoản và key đã lưu của nó
+    Remove { name: String },
+}
+#[derive(Clone, Copy, ValueEnum)]
+enum Kind {
+    /// API key, nhập ở bước sau
+    Key,
+    /// Đăng nhập của Kiro IDE trên máy này
+    Ide,
+    /// Đăng nhập của Kiro CLI trên máy này
+    Cli,
+}
+#[derive(Clone, Copy, ValueEnum)]
+enum Switch {
+    On,
+    Off,
 }
 
 #[derive(Subcommand)]
@@ -168,6 +214,9 @@ fn run(command: Cmd) -> Outcome {
             } else {
                 println!("Claude Code chưa được nối vào tg-hydra.");
             }
+            if desktop::disconnect(&dir)? {
+                println!("Đã gỡ khỏi Claude Desktop. Thoát hẳn rồi mở lại app để áp dụng.");
+            }
             println!(
                 "Dữ liệu vẫn còn trong {}. Xoá thư mục đó nếu không dùng nữa.",
                 dir.display()
@@ -187,6 +236,9 @@ fn run(command: Cmd) -> Outcome {
         Cmd::Status => status(&dir)?,
         Cmd::Logs(args) => logs::show(&Client::new(&dir)?.0, &args)?,
         Cmd::Key { command } => key(&dir, command)?,
+        Cmd::Account { command } => account(&dir, command)?,
+        Cmd::Desktop { switch } => connect_desktop(&dir, switch)?,
+        Cmd::DesktopKey => println!("{}", Client::new(&dir)?.0.key),
         Cmd::Mode { mode, name } => set_mode(&dir, mode, name)?,
         Cmd::Open => open_app()?,
     }
@@ -212,9 +264,15 @@ fn setup(dir: &Path, port: Option<u16>) -> Outcome {
         "  Đã sửa {} (bản cũ được giữ lại để khôi phục)",
         text(&c, "claudeSettings")
     );
+    // Its address may have changed with the port.
+    if desktop::wanted(dir) {
+        client.call("PUT", "/api/desktop", Some(json!({ "on": true })))?;
+    }
     let kiro = client.call("GET", "/api/kiro", None)?;
     match kiro["problem"].as_str() {
-        Some(problem) => println!("\n{problem}\nBước tiếp theo: tg-hydra key set"),
+        Some(problem) => println!(
+            "\n{problem}\nBước tiếp theo: tg-hydra key set (hoặc dùng đăng nhập có sẵn: tg-hydra account add cli)"
+        ),
         None => println!("Mở phiên Claude mới để dùng."),
     }
     Ok(())
@@ -246,19 +304,106 @@ fn status(dir: &Path) -> Outcome {
             let c = client.call("GET", "/api/connections", None)?;
             println!("Kết nối      {}", describe(&c));
             let k = client.call("GET", "/api/kiro", None)?;
-            let way = if text(&k, "signIn") == "ide" {
-                "Kiro IDE"
-            } else {
-                "API key"
-            };
-            println!(
-                "Kiro         {way}: {}",
-                k["problem"].as_str().unwrap_or("đã có đăng nhập")
-            );
+            print_accounts(&k);
+            let d = client.call("GET", "/api/desktop", None)?;
+            if d["connected"] == true {
+                println!("Desktop      Claude Desktop đi qua tg-hydra");
+            }
         }
     }
     Ok(())
 }
+fn print_accounts(k: &Value) {
+    let list = k["accounts"].as_array().into_iter().flatten();
+    for (i, a) in list.enumerate() {
+        let state = if a["off"] == true {
+            "đang tắt"
+        } else {
+            a["problem"].as_str().or(a["restReason"].as_str()).unwrap_or("sẵn sàng")
+        };
+        let kind = match text(a, "kind") {
+            "ide" => "Kiro IDE",
+            "cli" => "Kiro CLI",
+            _ => "API key",
+        };
+        let head = if i == 0 { "Tài khoản" } else { "" };
+        println!("{head:<12} {}. {} ({kind}): {state}", i + 1, text(a, "name"));
+    }
+    if k["accounts"].as_array().is_none_or(Vec::is_empty) {
+        println!("Tài khoản    chưa có. Thêm: tg-hydra account add key");
+    }
+}
+
+fn account(dir: &Path, command: Option<Account>) -> Outcome {
+    let client = Client::new(dir)?;
+    let accounts = client.call("GET", "/api/kiro", None)?;
+    let list = accounts["accounts"].as_array().cloned().unwrap_or_default();
+    let find = |name: &str| {
+        let found = list
+            .iter()
+            .find(|a| text(a, "name").to_lowercase() == name.to_lowercase());
+        found
+            .cloned()
+            .ok_or_else(|| format!("Không có tài khoản tên “{name}”. Xem danh sách: tg-hydra account"))
+    };
+    let turn = |name: &str, off: bool| -> Outcome {
+        let mut a = find(name)?;
+        a["off"] = json!(off);
+        client.call("POST", "/api/kiro/accounts", Some(json!({ "entry": a })))?;
+        Ok(())
+    };
+    match command {
+        None => {}
+        Some(Account::Add { kind, name }) => {
+            let (kind, key) = match kind {
+                Kind::Key => ("apiKey", Some(read_key()?)),
+                Kind::Ide => ("ide", None),
+                Kind::Cli => ("cli", None),
+            };
+            let entry = json!({ "kind": kind, "name": name.unwrap_or_default() });
+            client.call(
+                "POST",
+                "/api/kiro/accounts",
+                Some(json!({ "entry": entry, "apiKey": key })),
+            )?;
+        }
+        Some(Account::First { name }) => {
+            let first = find(&name)?["id"].clone();
+            let rest = list.iter().map(|a| a["id"].clone()).filter(|id| *id != first);
+            let ids: Vec<Value> = std::iter::once(first.clone()).chain(rest).collect();
+            client.call("POST", "/api/kiro/order", Some(json!({ "ids": ids })))?;
+        }
+        Some(Account::On { name }) => turn(&name, false)?,
+        Some(Account::Off { name }) => turn(&name, true)?,
+        Some(Account::Remove { name }) => {
+            let id = find(&name)?;
+            client.call("DELETE", &format!("/api/kiro/accounts/{}", text(&id, "id")), None)?;
+        }
+    }
+    print_accounts(&client.call("GET", "/api/kiro", None)?);
+    Ok(())
+}
+
+fn connect_desktop(dir: &Path, switch: Option<Switch>) -> Outcome {
+    let client = Client::new(dir)?;
+    let body = switch.map(|s| json!({ "on": matches!(s, Switch::On) }));
+    let method = if body.is_some() { "PUT" } else { "GET" };
+    let changed = body.is_some();
+    let d = client.call(method, "/api/desktop", body)?;
+    println!(
+        "Claude Desktop {}.",
+        match (d["installed"] == true, d["connected"] == true) {
+            (_, true) => "đi qua tg-hydra",
+            (true, false) => "không đi qua tg-hydra",
+            (false, false) => "chưa có trên máy này",
+        }
+    );
+    if changed {
+        println!("Thoát hẳn Claude Desktop (cả biểu tượng ở khay) rồi mở lại để áp dụng.");
+    }
+    Ok(())
+}
+
 fn describe(c: &Value) -> String {
     let name = |list: &str, id: &str| {
         let found = c[list].as_array().into_iter().flatten().find(|e| text(e, "id") == id);
@@ -315,22 +460,26 @@ fn set_mode(dir: &Path, mode: Option<Mode>, name: Option<String>) -> Outcome {
     Ok(())
 }
 
+/// Piped input works too; the key is never an argument, which other programs could see.
+fn read_key() -> Outcome<String> {
+    let key = if std::io::stdin().is_terminal() {
+        rpassword::prompt_password("Dán API key của Kiro (không hiện ra): ")?
+    } else {
+        let mut key = String::new();
+        std::io::stdin().take(10_000).read_to_string(&mut key)?;
+        key
+    };
+    if key.trim().is_empty() {
+        return Err("Chưa nhập key.".into());
+    }
+    Ok(key.trim().to_owned())
+}
+
 fn key(dir: &Path, command: Key) -> Outcome {
     let client = Client::new(dir)?;
     match command {
         Key::Set => {
-            // Piped input works too; the key is never an argument, which other programs could see.
-            let key = if std::io::stdin().is_terminal() {
-                rpassword::prompt_password("Dán API key của Kiro (không hiện ra): ")?
-            } else {
-                let mut key = String::new();
-                std::io::stdin().take(10_000).read_to_string(&mut key)?;
-                key
-            };
-            if key.trim().is_empty() {
-                return Err("Chưa nhập key.".into());
-            }
-            client.call("PUT", "/api/kiro", Some(json!({ "apiKey": key.trim() })))?;
+            client.call("PUT", "/api/kiro", Some(json!({ "apiKey": read_key()? })))?;
             println!("Đã lưu. Kiểm tra thử: tg-hydra key test");
         }
         Key::Remove => {
@@ -340,7 +489,8 @@ fn key(dir: &Path, command: Key) -> Outcome {
         Key::Test { chat } => {
             let u = client.call("GET", "/api/usage", None)?;
             println!(
-                "Kiro nhận đăng nhập này. Gói: {}",
+                "Kiro nhận đăng nhập này ({}). Gói: {}",
+                text(&u, "account"),
                 u["plan"].as_str().unwrap_or("không rõ")
             );
             for c in u["credits"].as_array().into_iter().flatten() {

@@ -50,14 +50,14 @@ pub fn hook_command(exe: &Path) -> String {
     }
 }
 
-fn read(path: &Path) -> io::Result<Option<String>> {
+pub(crate) fn read(path: &Path) -> io::Result<Option<String>> {
     match std::fs::read_to_string(path) {
         Ok(t) => Ok(Some(t)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(io::Error::other(format!("Không đọc được {}: {e}", path.display()))),
     }
 }
-fn parse(path: &Path, text: Option<&str>) -> io::Result<Map<String, Value>> {
+pub(crate) fn parse(path: &Path, text: Option<&str>) -> io::Result<Map<String, Value>> {
     let text = text.unwrap_or_default().trim_start_matches('\u{feff}');
     if text.trim().is_empty() {
         return Ok(Map::new());
@@ -71,7 +71,7 @@ fn parse(path: &Path, text: Option<&str>) -> io::Result<Map<String, Value>> {
     }
 }
 /// Replaces the file, keeping a symbolic link (dotfiles) and the file's permissions.
-fn replace(path: &Path, text: &str) -> io::Result<()> {
+pub(crate) fn replace(path: &Path, text: &str) -> io::Result<()> {
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
     let permissions = std::fs::metadata(&target).ok().map(|m| m.permissions());
     write_private(&target, text.as_bytes())?;
@@ -243,7 +243,7 @@ pub fn connect(path: &Path, dir: &Path, config: &Config, models: &[String], comm
     replace(path, &text)?;
     Ok(true)
 }
-fn pretty(map: &Map<String, Value>) -> String {
+pub(crate) fn pretty(map: &Map<String, Value>) -> String {
     let mut text = serde_json::to_string_pretty(map).unwrap_or_default();
     text.push('\n');
     text
