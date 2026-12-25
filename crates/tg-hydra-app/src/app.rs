@@ -85,6 +85,7 @@ pub struct Hydra {
     ctx: egui::Context,
     /// Frames until the window is put away, after a start without one.
     hide_in: Option<u8>,
+    #[cfg(any(windows, target_os = "macos"))]
     explain_close: bool,
     /// The server stopped while the window was closed; it starts again with the window.
     asleep: bool,
@@ -148,6 +149,7 @@ impl Hydra {
             prefs,
             ctx,
             hide_in: hidden.then_some(2),
+            #[cfg(any(windows, target_os = "macos"))]
             explain_close: false,
             asleep: false,
             touched: None,
@@ -1095,6 +1097,7 @@ pub fn chosen(c: &Value) -> Option<&Value> {
     };
     c[list].as_array()?.iter().find(|e| e["id"] == c[key])
 }
+#[cfg(any(windows, target_os = "macos"))]
 pub fn mode_label(c: &Value) -> String {
     match (text(c, "mode"), chosen(c)) {
         ("proxy", Some(e)) => format!("Through proxy {}", text(e, "name")),
