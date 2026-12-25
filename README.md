@@ -2,7 +2,7 @@
 
 Dùng Claude Code và Claude Desktop với tài khoản Kiro qua một server chạy ngay trên máy bạn. Gõ `claude` là server tự bật, không cần Docker hay Cloudflare. Toàn bộ viết bằng Rust, kể cả app desktop.
 
-![Tổng quan](docs/screenshots/tong-quan.png)
+![Trang Overview, với số liệu mẫu](docs/screenshots/overview.png)
 
 ## Có gì
 
@@ -13,17 +13,22 @@ Dùng Claude Code và Claude Desktop với tài khoản Kiro qua một server ch
   - **Gateway**: chuyển cho một gateway tương thích Anthropic (tg-gateway, LiteLLM...).
   - **Off**: Claude chạy như khi chưa cài. Áp dụng cho phiên mới.
 - **Log trực tiếp** cho cả ba chế độ: model, trạng thái, thời gian, token, credit, từng bước và câu trả lời đang chạy. Proxy hỏng thì báo lỗi, không lén đi thẳng.
+- **Overview**: số yêu cầu, credit và token theo ngày, tuần, tháng, lịch hoạt động, credit Kiro còn lại, và nút thử từng kết nối.
 - **Nhiều tài khoản Kiro**: API key, đăng nhập có sẵn của Kiro IDE hoặc của Kiro CLI (`kiro-cli`). Dùng tài khoản trên cùng; hết credit hoặc lỗi đăng nhập thì chuyển sang tài khoản kế tiếp. Bị giới hạn tốc độ (429) thì không chuyển.
 - **Ảnh trong hội thoại**: ảnh bạn dán và ảnh do tool trả về đều tới được Kiro.
 - **Claude Desktop**: nối và gỡ bằng một nút trong **Connect**.
 - **Chạy nền**: đóng cửa sổ thì app và server vẫn chạy. Mở lại từ biểu tượng ở khay (Windows), Dock hoặc thanh menu (macOS). Chọn thoát hẳn khi đóng, hoặc mở cùng máy, trong **Settings** → **Run in background**.
-- **Tiết kiệm credit**: bỏ kết quả tool cũ, tóm tắt hội thoại dài, nhớ câu trả lời giống hệt.
+- **Tiết kiệm credit**: bỏ kết quả tool cũ, tóm tắt hội thoại dài, nhớ câu trả lời giống hệt. Việc nhỏ như đặt tiêu đề và kiểm tra auto mode dùng model rẻ hơn (mặc định `claude-haiku-5.5`).
+- **Tự khớp model**: Claude gọi phiên bản chưa bật thì dùng model cùng dòng (Opus, Sonnet, Haiku) đang bật.
+- **Giao diện** tiếng Anh, sáng hoặc tối, ba bộ màu. Phím `1` đến `6` để chuyển trang, `/` để tìm trong log và lịch sử.
+
+![Trang Live log, với số liệu mẫu](docs/screenshots/log.png)
 
 ## Cài
 
 1. Tải bản cho máy của bạn ở mục [Releases](https://github.com/trangioi1999/tg-hydra/releases), hoặc trong lần chạy mới nhất ở [Actions](https://github.com/trangioi1999/tg-hydra/actions).
 2. Giải nén. Hai tệp `tg-hydra` và `tg-hydra-app` phải nằm cùng chỗ. macOS: kéo **TG Hydra.app** vào Applications.
-3. Mở app, vào **Accounts**, bấm **Add key** để nhập API key của Kiro, hoặc **Add account** để dùng đăng nhập của Kiro IDE hay Kiro CLI. App tự kiểm tra, không tốn credit.
+3. Mở app, vào **Accounts**, bấm **Add account**, rồi nhập API key của Kiro hoặc chọn đăng nhập có sẵn của Kiro IDE hay Kiro CLI. App tự kiểm tra, không tốn credit.
 4. Vào **Connect**, chọn **Local**, đồng ý sửa `settings.json` của Claude Code.
 5. Mở phiên `claude` mới.
 
@@ -33,6 +38,10 @@ App chưa ký bằng tài khoản nhà phát triển nên hệ điều hành s�
 - Windows: **Thông tin thêm** → **Vẫn chạy**.
 
 Linux cần `libxkbcommon-x11` (Ubuntu: `sudo apt install libxkbcommon-x11-0`) và một dịch vụ Secret Service như GNOME Keyring để giữ key.
+
+### Đổi cổng
+
+Mặc định là 8787. Đổi trong **Settings** → **Connection and limits** → **Port** (từ 1024 đến 65535). Server khởi động lại ở cổng mới, Claude Code và Claude Desktop đang nối được sửa theo. Không sửa được thì tất cả trở về cổng cũ.
 
 ### Claude Desktop
 
@@ -89,5 +98,7 @@ cargo test
 ```
 
 Test dùng Kiro, proxy và gateway giả trong thư mục tạm, không đụng tới `~/.claude`, Claude Desktop, Kiro hay Keychain thật. Xem [docs/plan.md](docs/plan.md).
+
+Nguồn của icon nằm trong [design/icons](design/icons).
 
 Giấy phép AGPL-3.0-or-later. Dự án độc lập, không thuộc AWS, Kiro hay Anthropic.
