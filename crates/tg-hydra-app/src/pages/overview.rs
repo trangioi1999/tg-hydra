@@ -11,12 +11,25 @@ use eframe::egui::{self, Align, CornerRadius, Frame, Layout, Margin, Rect, RichT
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Credits are also spent outside this app, so they are asked for again while it is open.
+const USAGE_EVERY: Duration = Duration::from_secs(60);
+/// Sooner after a request, but not after each one of a busy run.
+const USAGE_GAP: Duration = Duration::from_secs(15);
+/// Kiro needs a moment to count a request.
+const USAGE_COUNTED: Duration = Duration::from_secs(4);
 
 pub struct Overview {
     period: Period,
     back: u32,
     load: Load,
     usage: Load,
+    usage_asked: Option<Instant>,
+    /// When a request ended that the shown credits do not include yet.
+    spent: Option<Instant>,
+    /// When the shown credits came, in milliseconds.
+    usage_came: i64,
     desktop: Load,
     hide_onboarding: bool,
     chart_credits: bool,
@@ -31,6 +44,9 @@ impl Default for Overview {
             back: 0,
             load: Load::default(),
             usage: Load::default(),
+            usage_asked: None,
+            spent: None,
+            usage_came: 0,
             desktop: Load::default(),
             hide_onboarding: false,
             chart_credits: false,
@@ -48,11 +64,36 @@ impl Overview {
         }
     }
     pub fn refresh_usage(&mut self) {
-        self.usage.refresh();
+        self.usage_asked = None;
+    }
+    /// A request ended, so there are fewer credits than shown.
+    pub fn credits_spent(&mut self) {
+        self.spent = Some(Instant::now());
+    }
+    /// Called in every frame of an open window, whatever its page: the side bar shows credits.
+    pub fn keep_usage(&mut self, api: &Api, ctx: &egui::Context) {
+        let now = Instant::now();
+        let due = self.usage_asked.map_or(now, |asked| usage_due(asked, self.spent));
+        if due <= now {
+            self.usage.refresh();
+            (self.usage_asked, self.spent) = (Some(now), None);
+        }
+        let before = self.usage.value.clone();
+        let after = self.usage.show(api, "/api/usage");
+        if after.as_ref().map(Arc::as_ptr) != before.as_ref().map(Arc::as_ptr) {
+            self.usage_came = chrono::Local::now().timestamp_millis();
+        }
+        let next = usage_due(self.usage_asked.unwrap_or(now), self.spent);
+        ctx.request_repaint_after(next.saturating_duration_since(now));
     }
     pub fn usage_value(&self) -> Option<Arc<Value>> {
         self.usage.value.clone()
     }
+}
+
+fn usage_due(asked: Instant, spent: Option<Instant>) -> Instant {
+    let regular = asked + USAGE_EVERY;
+    spent.map_or(regular, |at| (at + USAGE_COUNTED).max(asked + USAGE_GAP).min(regular))
 }
 
 /// Day, week or month, and stepping back in time.
@@ -96,7 +137,7 @@ impl Hydra {
             Some(json!({ "kind": "local", "id": "" })),
             |app, r| {
                 app.overview.diag_busy.remove("kiro");
-                app.overview.usage.refresh();
+                app.overview.refresh_usage();
                 match r {
                     Ok(v) => app.overview.diag_kiro = Some((v["ok"] == true, text(&v, "message").to_owned())),
                     Err(e) => app.overview.diag_kiro = Some((false, e)),
@@ -127,7 +168,7 @@ impl Hydra {
     pub fn page_overview(&mut self, ui: &mut Ui, api: &Api) {
         let (query, _) = period(self.overview.period, self.overview.back);
         let data = self.overview.load.show(api, &format!("/api/overview?{query}"));
-        let usage = self.overview.usage.show(api, "/api/usage");
+        let usage = self.overview.usage_value();
         let desktop = self.overview.desktop.show(api, "/api/desktop");
         let connections = self.connections.value.clone();
         let lead = match data.as_ref().map(|d| d["firstPromptToday"].as_i64()) {
@@ -166,7 +207,7 @@ impl Hydra {
 
                     // Only without a usable Kiro account. Being disconnected is a choice, and the
                     // route below shows it.
-                    if !self.overview.hide_onboarding && self.overview.usage.error.is_some() {
+                    if !self.overview.hide_onboarding && usage.is_none() && self.overview.usage.error.is_some() {
                         let p = palette(ui);
                         Frame::new()
                             .fill(p.surface)
@@ -261,7 +302,13 @@ impl Hydra {
 
                     let mut draw_right = |ui: &mut Ui| {
                         if let Some(d) = &data {
-                            if credits(ui, usage.as_deref(), self.overview.usage.error.as_deref(), d) {
+                            if credits(
+                                ui,
+                                usage.as_deref(),
+                                self.overview.usage.error.as_deref(),
+                                self.overview.usage_came,
+                                d,
+                            ) {
                                 open_accounts = true;
                             }
                             ui.add_space(12.0);
@@ -540,7 +587,7 @@ fn numbers(ui: &mut Ui, d: &Value, kind: Period, back: u32) {
     }
 }
 
-fn credits(ui: &mut Ui, usage: Option<&Value>, error: Option<&str>, d: &Value) -> bool {
+fn credits(ui: &mut Ui, usage: Option<&Value>, error: Option<&str>, came: i64, d: &Value) -> bool {
     let mut open_accounts = false;
     let p = palette(ui);
     card(ui, |ui| {
@@ -575,7 +622,10 @@ fn credits(ui: &mut Ui, usage: Option<&Value>, error: Option<&str>, d: &Value) -
             if let Some(at) = c["resetAt"].as_i64() {
                 let day = chrono::DateTime::from_timestamp_millis(at)
                     .map(|t| t.with_timezone(&chrono::Local).format("%b %-d").to_string());
-                muted(ui, format!("Resets {}", day.unwrap_or_default()));
+                muted(
+                    ui,
+                    format!("Resets {} · Updated {}", day.unwrap_or_default(), short_clock(came)),
+                );
             }
         }
         let budget = num(&d["settings"], "monthlyCreditBudget");
@@ -643,4 +693,19 @@ fn models(ui: &mut Ui, d: &Value, height: f32) {
             );
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credits_are_asked_for_again_and_sooner_after_a_request() {
+        let asked = Instant::now();
+        let at = |s: u64| asked + Duration::from_secs(s);
+        assert_eq!(usage_due(asked, None), at(60));
+        assert_eq!(usage_due(asked, Some(at(30))), at(34));
+        assert_eq!(usage_due(asked, Some(at(1))), at(15));
+        assert_eq!(usage_due(asked, Some(at(59))), at(60));
+    }
 }

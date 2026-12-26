@@ -317,6 +317,7 @@ impl Hydra {
                 Event::Ready(api) => {
                     self.rows.clear();
                     self.connections.refresh();
+                    self.overview.refresh_usage();
                     (self.api, self.down) = (Some(api), None);
                     self.asleep = false;
                 }
@@ -342,6 +343,7 @@ impl Hydra {
         self.rows.truncate(ROWS);
         if done {
             self.overview.refresh();
+            self.overview.credits_spent();
         }
     }
 
@@ -1235,6 +1237,9 @@ impl eframe::App for Hydra {
             drop(api.call("GET", "/health?touch=1", None));
         }
         ctx.request_repaint_after(TOUCH);
+        if let Some(api) = self.api.clone() {
+            self.overview.keep_usage(&api, &ctx);
+        }
         if let Some(left) = self.hide_in {
             // The window is always shown with its first frame.
             self.hide_in = left.checked_sub(1);
