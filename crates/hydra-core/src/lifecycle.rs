@@ -19,6 +19,9 @@ pub enum Found {
     Ours {
         version: String,
         pid: u32,
+        /// It knows the key. False for a version too old to prove it, which is only
+        /// believed when the system says this user runs it.
+        proven: bool,
     },
     /// Another program, or tg-hydra with another configuration.
     Other,
@@ -96,16 +99,22 @@ pub fn find(config: &Config) -> Found {
         return Found::Nothing;
     };
     // `touch` counts as use: a server about to stop for idleness stays.
-    let path = "/health?touch=1";
-    match exchange(stream, config.port, "GET", path, "", "", Duration::from_secs(2)) {
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let path = format!("/health?touch=1&nonce={nonce}");
+    match exchange(stream, config.port, "GET", &path, "", "", Duration::from_secs(2)) {
         Ok((200, body)) => {
             let v: Value = serde_json::from_str(&body).unwrap_or_default();
             let text = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_owned();
-            if text("service") == SERVICE && text("keyId") == config.key_id() {
+            // The key goes to whoever this accepts, and any user can listen on a free port.
+            let proven = text("proof") == config.proof(&nonce);
+            if text("service") == SERVICE
+                && (proven || text("keyId") == config.key_id() && listener_is_mine(config.port))
+            {
                 let pid = v.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32;
                 Found::Ours {
                     version: text("version"),
                     pid,
+                    proven,
                 }
             } else {
                 Found::Other
@@ -117,22 +126,70 @@ pub fn find(config: &Config) -> Found {
     }
 }
 
+/// Whether this user's process listens on the port, as the system tells it. Windows has no
+/// simple way to ask, so the answer there is no.
+fn listener_is_mine(port: u16) -> bool {
+    // For tests, which cannot listen as another user.
+    if std::env::var_os("TG_HYDRA_TEST_STRANGER").is_some() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: getuid only returns a number.
+        let uid = unsafe { libc::getuid() };
+        if cfg!(target_os = "linux") {
+            return std::fs::read_to_string("/proc/net/tcp").is_ok_and(|t| listener_uid(&t, port) == Some(uid));
+        }
+        let out = Command::new("/usr/sbin/lsof")
+            .args(["-nP", "-a", "-t", "-sTCP:LISTEN", "-u", &uid.to_string()])
+            .arg(format!("-iTCP@127.0.0.1:{port}"))
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output();
+        out.is_ok_and(|o| !o.stdout.trim_ascii().is_empty())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = port;
+        false
+    }
+}
+/// Owner of the listener on 127.0.0.1 in Linux's `/proc/net/tcp`.
+#[cfg(unix)]
+fn listener_uid(table: &str, port: u16) -> Option<u32> {
+    let address = format!("{:08X}:{port:04X}", u32::from_ne_bytes([127, 0, 0, 1]));
+    table.lines().find_map(|l| {
+        let fields: Vec<&str> = l.split_whitespace().collect();
+        (*fields.get(1)? == address && *fields.get(3)? == "0A").then_some(())?;
+        fields.get(7)?.parse().ok()
+    })
+}
+
 fn version(v: &str) -> Vec<u32> {
     v.split(['.', '-']).map(|p| p.parse().unwrap_or(0)).collect()
 }
 
+/// `AddrInUse`: whatever listens there would receive the key and the prompts.
 fn busy_port(port: u16) -> io::Error {
-    io::Error::other(format!(
-        "Port {port} is used by another program. Close it, or change port: tg-hydra setup --port <port>"
-    ))
+    let text = format!(
+        "Port {port} is used by another program (or a tg-hydra too old to identify itself). Close it, or change port: tg-hydra setup --port <port>"
+    );
+    io::Error::new(io::ErrorKind::AddrInUse, text)
 }
 
 /// Makes sure this configuration's server is running. An older idle one is replaced.
 pub fn ensure(dir: &Path, exe: &Path) -> io::Result<Config> {
     let config = Config::load_or_create(dir)?;
+    if let Err(e) = crate::claude::protect(dir, &config) {
+        eprintln!("tg-hydra: Couldn't make Claude Code's settings private: {e}");
+    }
     match find(&config) {
         Found::Other => return Err(busy_port(config.port)),
-        Found::Ours { version: v, .. } if version(&v) >= version(VERSION) => return Ok(config),
+        Found::Ours {
+            version: v,
+            proven: true,
+            ..
+        } if version(&v) >= version(VERSION) => return Ok(config),
         Found::Ours { .. } => {
             // Refused while requests are running: the older server then simply stays.
             if !stop(&config, true)? {
@@ -314,6 +371,17 @@ pub fn connect_claude(dir: &Path, config: &Config, models: &[String]) -> io::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_owner_of_a_listener_is_read_from_the_linux_table() {
+        let local = format!("{:08X}", u32::from_ne_bytes([127, 0, 0, 1]));
+        let table = format!(
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: {local}:2253 00000000:0000 01 00000000:00000000 00:00000000 00000000   7 0 1\n   1: 00000000:2253 00000000:0000 0A 00000000:00000000 00:00000000 00000000   8 0 1\n   2: {local}:2253 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1001 0 1\n"
+        );
+        assert_eq!(listener_uid(&table, 8787), Some(1001));
+        assert_eq!(listener_uid(&table, 8788), None);
+    }
 
     #[test]
     fn a_program_whose_file_was_moved_away_uses_the_installed_copy() {

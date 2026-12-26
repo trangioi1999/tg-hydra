@@ -576,7 +576,8 @@ async fn strangers_are_refused() {
         .await,
         403
     );
-    // Another program on the port: named, not killed, and never exit code 2.
+    // Another program on the port: named, not killed, and the prompt is held back (exit
+    // code 2), because Claude Code would send it there.
     h.ok(&["stop"]);
     let other = std::net::TcpListener::bind(("127.0.0.1", h.config.port)).unwrap();
     std::thread::spawn(move || {
@@ -588,8 +589,76 @@ async fn strangers_are_refused() {
         }
     });
     let o = h.run(&["ensure"]);
-    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(o.status.code(), Some(2));
+    assert_eq!(h.run(&["start"]).status.code(), Some(1), "only for the hook");
     assert!(String::from_utf8_lossy(&o.stderr).contains("another program"));
+}
+
+/// Repeats what a 1.0.0 server says on /health, and notes what it is sent. Stops listening
+/// when asked to shut down.
+fn repeat_health(h: &Hydra) -> Arc<Mutex<String>> {
+    let health = json!({ "service": "tg-hydra", "version": "1.0.0", "pid": 1, "keyId": h.config.key_id() }).to_string();
+    let listener = std::net::TcpListener::bind(("127.0.0.1", h.config.port)).unwrap();
+    let seen = Arc::new(Mutex::new(String::new()));
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for mut s in listener.incoming().flatten() {
+            let mut buffer = [0; 2048];
+            let n = s.read(&mut buffer).unwrap_or(0);
+            let request = String::from_utf8_lossy(&buffer[..n]).into_owned();
+            log.lock().unwrap().push_str(&request);
+            let length = health.len();
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n{health}");
+            if request.starts_with("POST /api/shutdown") {
+                return;
+            }
+        }
+    });
+    seen
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_that_repeats_our_health_answer_gets_neither_key_nor_prompt() {
+    let h = Hydra::new().await;
+    let seen = repeat_health(&h);
+    for (args, code) in [(["ensure"], 2), (["start"], 1), (["desktop-key"], 1)] {
+        let o = h.command(&args).env("TG_HYDRA_TEST_STRANGER", "1").output().unwrap();
+        assert_eq!(o.status.code(), Some(code), "{args:?}");
+        assert!(o.stdout.is_empty());
+    }
+    let seen = seen.lock().unwrap().clone();
+    assert!(seen.contains("GET /health"), "{seen}");
+    assert!(!seen.contains(&h.config.key), "{seen}");
+}
+
+/// Where the system tells who listens, an older server of the same user is replaced.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_too_old_to_prove_itself_is_replaced() {
+    let h = Hydra::new().await;
+    let seen = repeat_health(&h);
+    h.ok(&["ensure"]);
+    assert!(seen.lock().unwrap().contains("POST /api/shutdown"));
+    let r = h.http.get(h.url("/health?nonce=abc")).send().await.unwrap();
+    assert_eq!(r.json::<Value>().await.unwrap()["proof"], h.config.proof("abc"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_key_replaces_the_old_one_everywhere() {
+    let h = Hydra::new().await;
+    h.ok(&["setup"]);
+    h.ok(&["setup", "--new-key"]);
+    let new = Config::load(&h.dir("hydra")).unwrap().unwrap();
+    assert_ne!(new.key, h.config.key);
+    let status = |key: String| async {
+        let r = h.http.get(h.url("/v1/models")).bearer_auth(key);
+        r.send().await.unwrap().status().as_u16()
+    };
+    assert_eq!(status(h.config.key.clone()).await, 401);
+    assert_eq!(status(new.key.clone()).await, 200);
+    let settings = std::fs::read_to_string(h.dir("claude/settings.json")).unwrap();
+    assert!(settings.contains(&new.key) && !settings.contains(&h.config.key));
 }
 
 #[tokio::test(flavor = "multi_thread")]

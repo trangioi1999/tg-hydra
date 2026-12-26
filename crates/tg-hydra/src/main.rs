@@ -36,6 +36,9 @@ enum Cmd {
         /// Local server port
         #[arg(long)]
         port: Option<u16>,
+        /// Replace this computer's key, if someone else may have seen it. Restart open Claude sessions afterwards
+        #[arg(long)]
+        new_key: bool,
     },
     /// Disconnect Claude Code and restore settings.json
     Uninstall,
@@ -151,12 +154,17 @@ fn main() -> ExitCode {
         // SAFETY: restores the default signal action before any thread exists.
         unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
     }
+    let ensure = matches!(cli.command, Cmd::Ensure { .. });
     match run(cli.command) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("tg-hydra: {e}");
-            // Never 2: from a hook that would block the prompt.
-            ExitCode::from(1)
+            // From a hook, 2 blocks the prompt. Only when something else holds the port: Claude
+            // Code would send it the prompt and the key.
+            let taken = e
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::AddrInUse);
+            ExitCode::from(if ensure && taken { 2 } else { 1 })
         }
     }
 }
@@ -206,7 +214,7 @@ fn run(command: Cmd) -> Outcome {
             };
             lifecycle::ensure(&dir, &program)?;
         }
-        Cmd::Setup { port } => setup(&dir, port)?,
+        Cmd::Setup { port, new_key } => setup(&dir, port, new_key)?,
         Cmd::Uninstall => {
             let path = claude::settings_path()?;
             if claude::disconnect(&dir)? {
@@ -248,13 +256,17 @@ fn run(command: Cmd) -> Outcome {
     Ok(())
 }
 
-fn setup(dir: &Path, port: Option<u16>) -> Outcome {
+fn setup(dir: &Path, port: Option<u16>, new_key: bool) -> Outcome {
     let mut config = Config::load_or_create(dir)?;
-    if let Some(port) = port.filter(|p| *p != config.port) {
+    let port = port.unwrap_or(config.port);
+    if new_key || port != config.port {
         if matches!(find(&config), Found::Ours { .. }) {
             lifecycle::stop(&config, false)?;
         }
         config.port = port;
+        if new_key {
+            config.key = config::new_key();
+        }
         config.save(dir)?;
     }
     let program = lifecycle::install(dir, &std::env::current_exe()?)?;
@@ -295,7 +307,7 @@ fn status(dir: &Path) -> Outcome {
     match find(&config) {
         Found::Nothing => println!("Server       off, starts when you use Claude"),
         Found::Other => println!("Server       port {} is used by another program", config.port),
-        Found::Ours { version, pid } => {
+        Found::Ours { version, pid, .. } => {
             println!(
                 "Server       running, {} (version {version}, pid {pid})",
                 config.base_url()

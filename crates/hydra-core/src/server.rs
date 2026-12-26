@@ -204,13 +204,17 @@ pub async fn run(app: Arc<App>, listener: TcpListener) -> std::io::Result<()> {
     tokio::select! { r = serving => r, () = limit => Ok(()) }
 }
 
-/// Unauthenticated: says only that tg-hydra is here and whose configuration it runs.
+/// Unauthenticated: says only that tg-hydra is here and whose configuration it runs. With a
+/// `nonce` it also proves that it knows the key.
 async fn health(State(app): Shared, Query(q): Params) -> Response {
     if q.contains_key("touch") {
         app.touch();
     }
-    let body =
+    let mut body =
         json!({ "service": SERVICE, "version": VERSION, "pid": std::process::id(), "keyId": app.config.key_id() });
+    if let Some(nonce) = q.get("nonce").filter(|n| n.len() <= 64) {
+        body["proof"] = json!(app.config.proof(nonce));
+    }
     reply(200, body.to_string())
 }
 

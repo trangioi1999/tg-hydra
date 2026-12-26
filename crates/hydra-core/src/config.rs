@@ -17,9 +17,17 @@ impl Config {
     pub fn base_url(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
     }
-    /// Shown by /health so `ensure` knows the server belongs to this configuration.
+    /// Shown by /health. Anyone can read it there and repeat it, so it proves nothing.
     pub fn key_id(&self) -> String {
         sha256_hex(&format!("tg-hydra key id {}", self.key))[..16].to_owned()
+    }
+    /// Answer to a random `nonce` that only a holder of the key can give. The port is part of
+    /// it, so an answer cannot be fetched from a server on another port.
+    pub fn proof(&self, nonce: &str) -> String {
+        use hmac::Mac;
+        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(self.key.as_bytes()).expect("any key length works");
+        mac.update(format!("tg-hydra health\n{}\n{nonce}", self.port).as_bytes());
+        mac.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect()
     }
     /// Reads the configuration, creating it on first use. Several first runs at once agree
     /// on one file: it appears complete or not at all, and only one creation wins.
@@ -30,11 +38,7 @@ impl Config {
         }
         let config = Config {
             port: DEFAULT_PORT,
-            key: format!(
-                "hydra-{}{}",
-                uuid::Uuid::new_v4().simple(),
-                uuid::Uuid::new_v4().simple()
-            ),
+            key: new_key(),
         };
         private_dir(dir)?;
         let temp = temp_name(&path);
@@ -60,6 +64,11 @@ impl Config {
     pub fn save(&self, dir: &Path) -> io::Result<()> {
         write_private(&dir.join("config.json"), serde_json::to_string_pretty(self)?.as_bytes())
     }
+}
+
+pub fn new_key() -> String {
+    let part = || uuid::Uuid::new_v4().simple();
+    format!("hydra-{}{}", part(), part())
 }
 
 /// `$TG_HYDRA_HOME`, else `~/.tg-hydra`.
