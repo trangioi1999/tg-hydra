@@ -532,6 +532,7 @@ async fn use_desktop(State(app): Shared, request: Request) -> Result<Response> {
         .map_err(desktop_error)
     })
     .await?;
+    app.connections_changed();
     desktop(State(app)).await
 }
 
@@ -679,16 +680,19 @@ async fn usage_over(
 
 async fn connections(State(app): Shared) -> Result<Response> {
     let app2 = app.clone();
-    let (system, connected) = blocking(move || {
+    let (system, connected, desktop) = blocking(move || {
         Ok((
             routes::system_proxy().map(|p| routes::host_of(&p.url)),
             crate::claude::connected(&app2.dir, &app2.config),
+            crate::desktop::Places::on_this_machine()
+                .is_ok_and(|places| crate::desktop::status(&places, &app2.dir).connected),
         ))
     })
     .await?;
     let mut v = serde_json::to_value(app.connections()).map_err(internal)?;
     v["systemProxy"] = json!(system);
     v["connected"] = json!(connected);
+    v["desktop"] = json!(desktop);
     v["claudeSettings"] = json!(crate::claude::settings_path().ok());
     v["port"] = json!(app.config.port);
     ok(v)

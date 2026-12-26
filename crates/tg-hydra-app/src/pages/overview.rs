@@ -1,6 +1,6 @@
 use super::activity::calendar;
 use crate::api::{Api, Load};
-use crate::app::{Hydra, Page, stops};
+use crate::app::{Hydra, Page, in_use, stops};
 use crate::format::{Period, compact, ms, num, number, period, short_clock, text};
 use crate::theme::{Palette, medium, mono, palette, regular, semibold};
 use crate::widgets::{
@@ -146,8 +146,6 @@ impl Hydra {
         let mut open_accounts = false;
         let mut check_kiro = false;
         let mut check_route: Option<(&'static str, String)> = None;
-        let mut check_claude = false;
-        let mut check_desktop = false;
 
         // The page fills the window and no more: the last card of each column takes what is left.
         let room = ui.available_height();
@@ -166,9 +164,9 @@ impl Hydra {
                     ui.spacing_mut().item_spacing = orig_spacing;
                     ui.set_width(max_w);
 
-                    // Onboarding banner when Kiro account or Claude Code is not ready yet
+                    // Onboarding banner until there is a Kiro account and Claude Code or Claude Desktop uses it
                     let has_account = usage.is_some() && self.overview.usage.error.is_none();
-                    let connected = connections.as_ref().is_some_and(|c| c["connected"] == true);
+                    let connected = connections.as_ref().is_some_and(|c| in_use(c));
                     if !self.overview.hide_onboarding && (!has_account || !connected) {
                         let p = palette(ui);
                         Frame::new()
@@ -197,8 +195,8 @@ impl Hydra {
                                         open_accounts = true;
                                     }
                                     if connected {
-                                        status(ui, p.good, "Claude Code connected");
-                                    } else if button(ui, "2. Connect Claude Code", second).clicked() {
+                                        status(ui, p.good, "Claude connected");
+                                    } else if button(ui, "2. Connect Claude", second).clicked() {
                                         open_connect = true;
                                     }
                                 });
@@ -238,7 +236,9 @@ impl Hydra {
                                     });
                                 });
                                 ui.add_space(6.0);
-                                path(ui, &stops(c), c["connected"] != true, is_running);
+                                path(ui, &stops(c), !in_use(c), is_running);
+                                ui.add_space(8.0);
+                                programs(ui, c, desktop.as_deref().is_some_and(|d| d["installed"] == true));
                             });
                             ui.add_space(12.0);
                         }
@@ -328,28 +328,6 @@ impl Hydra {
                                     }
                                 }
                             }
-
-                            // 3. Claude Code
-                            let cc_ok = connections.as_ref().is_some_and(|c| c["connected"] == true);
-                            let (cc_col, cc_txt) = if cc_ok {
-                                (p.good, "Connected")
-                            } else {
-                                (p.muted, "Not connected")
-                            };
-                            if diag_row(ui, "Claude Code", cc_txt, "", cc_col, false) {
-                                check_claude = true;
-                            }
-
-                            // 4. Claude Desktop
-                            let (cd_col, cd_txt) = match desktop.as_deref() {
-                                Some(d) if d["connected"] == true => (p.good, "Connected"),
-                                Some(d) if d["installed"] == true => (p.muted, "Not connected"),
-                                Some(_) => (p.faint, "Not installed"),
-                                None => (p.faint, "Not tested"),
-                            };
-                            if diag_row(ui, "Claude Desktop", cd_txt, "", cd_col, false) {
-                                check_desktop = true;
-                            }
                         });
                         // Last, because its length changes with the period.
                         if let Some(d) = &data {
@@ -392,14 +370,31 @@ impl Hydra {
         if let Some((kind, id)) = check_route {
             self.run_diag_route(kind, id);
         }
-        if check_claude {
-            self.connections.refresh();
-            self.say("Claude Code checked.", false);
+    }
+}
+
+/// Which programs use this server, and by which way.
+fn programs(ui: &mut Ui, c: &Value, desktop_installed: bool) {
+    let p = palette(ui);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 20.0;
+        for (name, on, shown) in [
+            ("Claude Desktop", c["desktop"] == true, desktop_installed),
+            ("Claude Code", c["connected"] == true, true),
+        ] {
+            if on {
+                status(ui, p.good, &format!("{name}: connected via {}", way(c)));
+            } else if shown {
+                status(ui, p.muted, &format!("{name}: not connected"));
+            }
         }
-        if check_desktop {
-            self.overview.desktop.refresh();
-            self.say("Claude Desktop checked.", false);
-        }
+    });
+}
+fn way(c: &Value) -> &'static str {
+    match text(c, "mode") {
+        "proxy" => "Proxy",
+        "gateway" => "Gateway",
+        _ => "Local",
     }
 }
 

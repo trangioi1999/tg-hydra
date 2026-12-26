@@ -687,7 +687,7 @@ pub fn path(ui: &mut Ui, stops: &[(String, String)], off: bool, running: bool) {
         // Brand icon on the left of each node
         let icon_rect = Rect::from_min_size(pos2(left + 10.0, node.center().y - 14.0), Vec2::splat(28.0));
         if name.starts_with("Claude") {
-            paint_claude_logo(&painter, icon_rect, true);
+            paint_claude_logo(&painter, icon_rect, name != "Claude Desktop");
         } else if name == "Anthropic" {
             paint_claude_logo(&painter, icon_rect, false);
         } else if name == "tg-hydra" {

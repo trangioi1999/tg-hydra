@@ -1,5 +1,5 @@
 use crate::api::{Api, Load};
-use crate::app::{Ask, Hydra, stops};
+use crate::app::{Ask, Hydra, in_use, stops};
 use crate::format::{moment, num, number, text};
 use crate::theme::{medium, mono, palette, regular, semibold};
 use crate::widgets::{
@@ -112,7 +112,7 @@ impl Hydra {
         };
         scroll().show(ui, |ui| {
             centered(ui, 1080.0, |ui| {
-                let off = c["connected"] != true;
+                let off = !in_use(&c);
                 card(ui, |ui| {
                     path(ui, &stops(&c), off, self.running() > 0);
                     ui.add_space(10.0);
@@ -122,6 +122,8 @@ impl Hydra {
                 self.entries(ui, &c, false);
                 ui.add_space(12.0);
                 self.entries(ui, &c, true);
+                ui.add_space(12.0);
+                self.claude_code(ui, &c);
                 ui.add_space(12.0);
                 self.desktop(ui, api);
                 ui.add_space(12.0);
@@ -147,6 +149,35 @@ impl Hydra {
         });
         let ctx = ui.ctx().clone();
         self.entry_form(&ctx, &c);
+    }
+
+    fn claude_code(&mut self, ui: &mut Ui, c: &Value) {
+        let p = palette(ui);
+        let on = c["connected"] == true;
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                claude_logo(ui, 22.0, true);
+                heading(ui, "Claude Code");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if on {
+                        if button(ui, "Disconnect", Look::Danger).clicked() {
+                            self.ask_claude(false);
+                        }
+                        status(ui, p.good, "Connected");
+                    } else if button(ui, "Connect", Look::Primary).clicked() {
+                        self.ask_claude(true);
+                    }
+                });
+            });
+            muted(
+                ui,
+                if on {
+                    "Follows the mode chosen above."
+                } else {
+                    "Use this server for claude in a terminal and in VS Code."
+                },
+            );
+        });
     }
 
     fn desktop(&mut self, ui: &mut Ui, api: &Api) {
@@ -187,7 +218,7 @@ impl Hydra {
             }
         });
     }
-    fn ask_desktop(&mut self, on: bool) {
+    pub fn ask_desktop(&mut self, on: bool) {
         let after = "Quit and reopen Claude Desktop to apply.";
         let what = if on {
             "Claude Desktop will use this server instead of your Claude account."
@@ -377,7 +408,7 @@ impl Hydra {
             for e in &items {
                 let p = palette(ui);
                 let id = text(e, "id");
-                let used = c["connected"] == true && c["mode"] == kind && c[key] == id;
+                let used = in_use(c) && c["mode"] == kind && c[key] == id;
                 ui.separator();
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {

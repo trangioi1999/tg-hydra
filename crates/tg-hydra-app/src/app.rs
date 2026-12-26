@@ -228,15 +228,36 @@ impl Hydra {
         });
     }
 
-    /// Changes the way out. Asks first when that edits Claude Code's settings.
+    /// Changes the way out for every program that is connected. Asks first when that edits a
+    /// program's settings.
     pub fn use_mode(&mut self, mode: &'static str, id: &str) {
-        let connected = self.connections.value.as_ref().is_some_and(|c| c["connected"] == true);
+        let is = |key: &str| self.connections.value.as_ref().is_some_and(|c| c[key] == true);
+        match (is("connected"), is("desktop"), mode) {
+            (false, true, "off") => self.ask_desktop(false),
+            // Claude Code stays as it is; it is connected on the Connect page.
+            (false, true, _) => self.set_mode(mode, id, false),
+            _ => self.set_mode(mode, id, true),
+        }
+    }
+    /// Connects or disconnects Claude Code; the way out stays the same.
+    pub fn ask_claude(&mut self, on: bool) {
+        let mode = match self.connections.value.as_ref().map(|c| text(c, "mode")) {
+            _ if !on => "off",
+            Some("proxy") => "proxy",
+            Some("gateway") => "gateway",
+            _ => "local",
+        };
+        self.set_mode(mode, "", true);
+    }
+    fn set_mode(&mut self, mode: &'static str, id: &str, claude: bool) {
+        let is = |key: &str| self.connections.value.as_ref().is_some_and(|c| c[key] == true);
+        let (connected, desktop) = (is("connected"), is("desktop"));
         let id = id.to_owned();
         let change = move |app: &mut Hydra| {
             app.run(
                 "PUT",
                 "/api/connections",
-                Some(json!({ "mode": mode, "id": id })),
+                Some(json!({ "mode": mode, "id": id, "connect": claude })),
                 move |app, r| match r {
                     Ok(v) => {
                         app.connections.value = Some(Arc::new(v));
@@ -251,13 +272,20 @@ impl Hydra {
                 },
             );
         };
-        if connected != (mode == "off") {
+        if !claude || connected != (mode == "off") {
             return change(self);
         }
         self.ask = Some(if mode == "off" {
             Ask {
                 title: "Disconnect Claude Code?".into(),
-                text: "New sessions will use Anthropic, not Kiro. Open sessions won't change.".into(),
+                text: format!(
+                    "New sessions will use Anthropic, not Kiro. Open sessions won't change.{}",
+                    if desktop {
+                        " Claude Desktop stays connected."
+                    } else {
+                        ""
+                    }
+                ),
                 yes: "Disconnect",
                 danger: false,
                 then: Box::new(change),
@@ -555,7 +583,7 @@ impl Hydra {
             return;
         };
         let p = palette(ui);
-        let off = c["connected"] != true;
+        let off = !in_use(&c);
         let now = if off { "off" } else { text(&c, "mode") };
         let first = |list: &str, key: &str| {
             let saved = text(&c, key).to_owned();
@@ -1106,11 +1134,20 @@ pub fn mode_label(c: &Value) -> String {
         _ => "Direct to Kiro".into(),
     }
 }
-/// The stops between Claude Code and the model, for the path drawing.
+/// Whether Claude Code or Claude Desktop goes through this server.
+pub fn in_use(c: &Value) -> bool {
+    c["connected"] == true || c["desktop"] == true
+}
+/// The stops between Claude and the model, for the path drawing.
 pub fn stops(c: &Value) -> Vec<(String, String)> {
     let host = |url: &str| url.split("://").nth(1).unwrap_or(url).trim_end_matches('/').to_owned();
-    let mut out = vec![("Claude Code".into(), "this computer".to_owned())];
-    if c["connected"] != true {
+    let first = match (c["connected"] == true, c["desktop"] == true) {
+        (true, true) => ("Claude", "Code and Desktop"),
+        (false, true) => ("Claude Desktop", "this computer"),
+        _ => ("Claude Code", "this computer"),
+    };
+    let mut out = vec![(first.0.to_owned(), first.1.to_owned())];
+    if !in_use(c) {
         out.push(("Anthropic".into(), "without Kiro".into()));
         return out;
     }
@@ -1284,4 +1321,21 @@ pub fn elapsed(row: &Value) -> f64 {
 }
 pub fn time(row: &Value) -> String {
     clock(row["started"].as_i64().unwrap_or(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn either_program_alone_counts_as_connected() {
+        let c =
+            |code: bool, desktop: bool| json!({ "connected": code, "desktop": desktop, "mode": "local", "port": 1 });
+        let names = |c: &Value| stops(c).into_iter().map(|s| s.0).collect::<Vec<_>>();
+        assert_eq!(names(&c(false, true)), ["Claude Desktop", "tg-hydra", "Kiro"]);
+        assert_eq!(names(&c(true, false)), ["Claude Code", "tg-hydra", "Kiro"]);
+        assert_eq!(names(&c(true, true)), ["Claude", "tg-hydra", "Kiro"]);
+        assert_eq!(names(&c(false, false)), ["Claude Code", "Anthropic"]);
+        assert!(in_use(&c(false, true)) && !in_use(&c(false, false)));
+    }
 }

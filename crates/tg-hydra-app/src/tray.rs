@@ -112,7 +112,7 @@ impl Tray {
 
     /// Shows the present state; called every frame, so it only touches the menu on a change.
     pub fn sync(&self, up: bool, asleep: bool, connections: Option<&Value>) {
-        let connected = connections.is_some_and(|c| c["connected"] == true);
+        let connected = connections.is_some_and(crate::app::in_use);
         let label = match connections {
             _ if asleep => "Server idle, starts when needed".to_owned(),
             _ if !up => "Server is off".to_owned(),

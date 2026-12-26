@@ -795,6 +795,10 @@ async fn claude_desktop_gets_its_key_from_a_command_that_starts_the_server() {
     assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
 
     assert!(h.ok(&["status"]).contains("Claude Desktop"));
+    // The app shows it as connected, and changing the way out leaves Claude Code alone.
+    let way = json!({ "mode": "local", "id": "", "connect": false });
+    let c = h.api("PUT", "/api/connections", Some(way)).await;
+    assert_eq!((&c["desktop"], &c["connected"]), (&json!(true), &json!(false)));
     // A new list of models reaches the app's configuration.
     let mut s = h.api("GET", "/api/settings", None).await["settings"].clone();
     s["models"] = json!(["claude-haiku-4.5"]);
@@ -803,6 +807,7 @@ async fn claude_desktop_gets_its_key_from_a_command_that_starts_the_server() {
     let profile = read(library.join(format!("{id}.json")));
     assert_eq!(profile["inferenceModels"], json!(["claude-haiku-4-5"]));
     h.ok(&["desktop", "off"]);
+    assert_eq!(h.api("GET", "/api/connections", None).await["desktop"], false);
     assert_eq!(read(file), json!({ "mcpServers": {} }));
     assert!(!library.join(format!("{id}.json")).exists());
 }
