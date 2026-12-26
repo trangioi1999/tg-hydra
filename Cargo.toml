@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/hydra-core", "crates/tg-hydra", "crates/tg-hydra-app"]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 rust-version = "1.95"
