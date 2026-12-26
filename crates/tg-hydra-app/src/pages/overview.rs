@@ -164,10 +164,9 @@ impl Hydra {
                     ui.spacing_mut().item_spacing = orig_spacing;
                     ui.set_width(max_w);
 
-                    // Onboarding banner until there is a Kiro account and Claude Code or Claude Desktop uses it
-                    let has_account = usage.is_some() && self.overview.usage.error.is_none();
-                    let connected = connections.as_ref().is_some_and(|c| in_use(c));
-                    if !self.overview.hide_onboarding && (!has_account || !connected) {
+                    // Only without a usable Kiro account. Being disconnected is a choice, and the
+                    // route below shows it.
+                    if !self.overview.hide_onboarding && self.overview.usage.error.is_some() {
                         let p = palette(ui);
                         Frame::new()
                             .fill(p.surface)
@@ -177,28 +176,15 @@ impl Hydra {
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal(|ui| {
-                                    let done = usize::from(has_account) + usize::from(connected);
-                                    ui.label(RichText::new(format!("Setup · {done} of 2 done")).font(semibold(13.0)));
+                                    ui.label(RichText::new("Set up a Kiro account").font(semibold(13.0)));
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         if button(ui, "Hide", Look::Quiet).clicked() {
                                             self.overview.hide_onboarding = true;
                                         }
+                                        if button(ui, "Open Accounts", Look::Primary).clicked() {
+                                            open_accounts = true;
+                                        }
                                     });
-                                });
-                                ui.add_space(6.0);
-                                // Only the next step stands out.
-                                let second = if has_account { Look::Primary } else { Look::Normal };
-                                ui.horizontal_wrapped(|ui| {
-                                    if has_account {
-                                        status(ui, p.good, "Kiro account added");
-                                    } else if button(ui, "1. Add Kiro account", Look::Primary).clicked() {
-                                        open_accounts = true;
-                                    }
-                                    if connected {
-                                        status(ui, p.good, "Claude connected");
-                                    } else if button(ui, "2. Connect Claude", second).clicked() {
-                                        open_connect = true;
-                                    }
                                 });
                             });
                         ui.add_space(12.0);
@@ -230,7 +216,12 @@ impl Hydra {
                                 ui.horizontal(|ui| {
                                     heading(ui, "Current route");
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if button(ui, "Change", Look::Normal).clicked() {
+                                        let (label, look) = if in_use(c) {
+                                            ("Change", Look::Normal)
+                                        } else {
+                                            ("Connect", Look::Primary)
+                                        };
+                                        if button(ui, label, look).clicked() {
                                             open_connect = true;
                                         }
                                     });
