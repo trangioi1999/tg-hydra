@@ -117,12 +117,13 @@ pub fn num(v: &Value, key: &str) -> f64 {
 fn client(id: &str) -> &str {
     match id {
         "claude-code" => "Claude Code",
+        "claude-desktop" => "Claude Desktop",
         "claude-code-ide" => "Claude Code in IDE",
         "other" => "Other tool",
         other => other,
     }
 }
-pub fn agent(name: &str) -> &str {
+fn agent(name: &str) -> &str {
     match name {
         "main" => "Main",
         "background" => "Background",
@@ -130,6 +131,14 @@ pub fn agent(name: &str) -> &str {
         "auto-mode" => "Auto mode",
         "" => "—",
         other => other,
+    }
+}
+/// The program a request came from, and its part when it is not the chat itself.
+pub fn source(row: &Value) -> String {
+    let name = client(text(row, "client"));
+    match text(row, "agent") {
+        "" | "main" => name.to_owned(),
+        part => format!("{name} · {}", agent(part)),
     }
 }
 pub fn route(row: &Value) -> String {
@@ -208,6 +217,13 @@ mod tests {
         assert_eq!(number(-0.04, 1), "0");
         assert_eq!(compact(21_649.0), "21.6K");
         assert_eq!((ms(94.0), ms(1500.0)), ("94 ms".into(), "1.5 s".into()));
+    }
+    #[test]
+    fn the_source_names_the_program() {
+        let of = |client: &str, agent: Value| source(&json!({ "client": client, "agent": agent }));
+        assert_eq!(of("claude-desktop", json!("main")), "Claude Desktop");
+        assert_eq!(of("claude-desktop", json!("subagent")), "Claude Desktop · Subagent");
+        assert_eq!(of("claude-code", Value::Null), "Claude Code");
     }
     #[test]
     fn steps_and_queries() {

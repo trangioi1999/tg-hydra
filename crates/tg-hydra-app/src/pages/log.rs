@@ -1,5 +1,5 @@
 use crate::app::{Hydra, elapsed, time};
-use crate::format::{agent, compact, ms, num, number, route, text};
+use crate::format::{compact, ms, num, number, route, source, text};
 use crate::theme::{medium, mono, palette, regular};
 use crate::widgets::{
     Icon, Look, cell, empty, icon_button, model_colors, route_colors, search_input, segments, status_color, title,
@@ -84,6 +84,7 @@ impl Hydra {
                 ["model", "route", "agent", "error_code", "error_message"]
                     .iter()
                     .any(|k| text(r, k).to_lowercase().contains(&wanted))
+                    || source(r).to_lowercase().contains(&wanted)
             };
             l.mode.is_none_or(|m| r["mode"] == m)
                 && match l.state {
@@ -153,9 +154,9 @@ const COLUMNS: [Column; 9] = [
     },
     Column {
         name: "Source",
-        width: 88.0,
+        width: 160.0,
         right: false,
-        from: 940.0,
+        from: 840.0,
     },
     Column {
         name: "Status",
@@ -167,7 +168,7 @@ const COLUMNS: [Column; 9] = [
         name: "First token",
         width: 86.0,
         right: true,
-        from: 860.0,
+        from: 940.0,
     },
     Column {
         name: "Tokens",
@@ -267,7 +268,7 @@ pub fn table(ui: &mut Ui, id: &str, rows: &[&Value], fill: bool, selected: Optio
                     let (_, mc) = model_colors(p, full);
                     (short_model(full, col_w).to_owned(), mono(12.0), mc)
                 }
-                "Source" => (agent(text(r, "agent")).to_owned(), regular(12.0), p.muted),
+                "Source" => (source(r), regular(12.0), p.muted),
                 "Status" => {
                     let word = match state {
                         0 => "Running".to_owned(),

@@ -59,7 +59,12 @@ pub fn format_row(r: &Value) -> String {
         Some("local") => "local".to_owned(),
         _ => format!("{}:{}", text("mode"), text("route")),
     };
-    let head = format!("{time}  {route:<18} {:<20} {:<10}", text("model"), text("agent"));
+    let head = format!(
+        "{time}  {route:<18} {:<20} {:<15} {:<10}",
+        text("model"),
+        text("client"),
+        text("agent")
+    );
     let status = r["status"].as_i64().unwrap_or(0);
     if status == 0 {
         return format!("{head} … running");
@@ -87,10 +92,13 @@ mod tests {
 
     #[test]
     fn rows_say_where_and_why() {
-        let r = json!({ "mode": "proxy", "route": "Văn phòng", "model": "m", "status": 502, "latency": 1500,
+        let r = json!({ "mode": "proxy", "route": "Văn phòng", "model": "m", "client": "claude-desktop", "status": 502, "latency": 1500,
             "input_tokens": 12_345, "output_tokens": 0, "error_code": "proxy_auth", "error_message": "sai mật khẩu" });
         let line = format_row(&r);
-        assert!(line.contains("proxy:Văn phòng") && line.contains("12.3k→0"), "{line}");
+        assert!(
+            line.contains("proxy:Văn phòng") && line.contains("claude-desktop") && line.contains("12.3k→0"),
+            "{line}"
+        );
         assert!(line.ends_with("✕ proxy_auth: sai mật khẩu"));
     }
 }

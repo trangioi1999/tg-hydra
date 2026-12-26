@@ -795,7 +795,7 @@ impl Hydra {
                         let saved = num(&r, "saved_tokens");
                         let facts = [
                             ("Time", moment(r["started"].as_i64().unwrap_or(0)), p.ink),
-                            ("Source", crate::format::agent(text(&r, "agent")).to_owned(), p.ink),
+                            ("Source", crate::format::source(&r), p.ink),
                             (
                                 "Tokens in → out",
                                 format!(

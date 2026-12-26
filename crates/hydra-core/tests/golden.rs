@@ -181,7 +181,12 @@ fn clients_agents_and_sessions_match() {
         );
     }
     for a in g["agents"].as_array().unwrap() {
-        assert_eq!(json!(detect_agent(&a["body"])), a["agent"], "{}", a["body"]);
+        assert_eq!(
+            json!(detect_agent(&HeaderMap::new(), &a["body"])),
+            a["agent"],
+            "{}",
+            a["body"]
+        );
     }
     for s in g["sessions"].as_array().unwrap() {
         assert_eq!(

@@ -418,7 +418,7 @@ async fn run(app: &Arc<App>, s: &Settings, rec: &mut Record, out: &mut Out, inco
     let mut raw: Value =
         serde_json::from_slice(&body).map_err(|_| err(400, "invalid_json", "The request is not valid JSON."))?;
     let session = detect_session(&incoming.headers, &raw);
-    let agent = detect_agent(&raw);
+    let agent = detect_agent(&incoming.headers, &raw);
     let model = get_str(&raw, "model")
         .unwrap_or_default()
         .chars()
