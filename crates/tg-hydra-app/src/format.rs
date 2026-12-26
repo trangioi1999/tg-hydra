@@ -116,7 +116,7 @@ pub fn num(v: &Value, key: &str) -> f64 {
 
 fn client(id: &str) -> &str {
     match id {
-        "claude-code" => "Claude Code",
+        "claude-code" => "Claude CLI",
         "claude-desktop" => "Claude Desktop",
         "claude-code-ide" => "Claude Code in IDE",
         "other" => "Other tool",
@@ -133,11 +133,11 @@ fn agent(name: &str) -> &str {
         other => other,
     }
 }
-/// The program a request came from, and its part when it is not the chat itself.
+/// The program a request came from, and which part of it: the chat itself is "Main".
 pub fn source(row: &Value) -> String {
     let name = client(text(row, "client"));
     match text(row, "agent") {
-        "" | "main" => name.to_owned(),
+        "" => name.to_owned(),
         part => format!("{name} · {}", agent(part)),
     }
 }
@@ -221,9 +221,11 @@ mod tests {
     #[test]
     fn the_source_names_the_program() {
         let of = |client: &str, agent: Value| source(&json!({ "client": client, "agent": agent }));
-        assert_eq!(of("claude-desktop", json!("main")), "Claude Desktop");
+        assert_eq!(of("claude-desktop", json!("main")), "Claude Desktop · Main");
         assert_eq!(of("claude-desktop", json!("subagent")), "Claude Desktop · Subagent");
-        assert_eq!(of("claude-code", Value::Null), "Claude Code");
+        assert_eq!(of("claude-code", json!("main")), "Claude CLI · Main");
+        assert_eq!(of("claude-code", json!("subagent")), "Claude CLI · Subagent");
+        assert_eq!(of("other", Value::Null), "Other tool");
     }
     #[test]
     fn steps_and_queries() {
