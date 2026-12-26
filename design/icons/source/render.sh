@@ -1,0 +1,2 @@
+cd $(dirname $0); python3 -m http.server 18950 --bind 127.0.0.1 >/dev/null 2>&1 & P=$!; sleep 1
+for v in big small crab; do u=final.html#$v; [ $v = crab ] && u=mark.html; "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --headless=new --user-data-dir=$PWD/prof --use-angle=metal --hide-scrollbars --default-background-color=00000000 --force-device-scale-factor=2.32728 --window-size=440,440 --virtual-time-budget=6000 --screenshot=$PWD/$v.png "http://127.0.0.1:18950/$u" 2>&1 | grep written; done; kill $P

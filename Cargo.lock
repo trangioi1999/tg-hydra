@@ -1890,7 +1890,7 @@ checksum = "62d75c6c4b2ce8385bdbe2bd2355b3df6a50f75d42b18d460d05c6e094c025b3"
 
 [[package]]
 name = "hydra-core"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "axum",
  "bytes",
@@ -4305,7 +4305,7 @@ dependencies = [
 
 [[package]]
 name = "tg-hydra"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "axum",
  "chrono",
@@ -4325,7 +4325,7 @@ dependencies = [
 
 [[package]]
 name = "tg-hydra-app"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "eframe",

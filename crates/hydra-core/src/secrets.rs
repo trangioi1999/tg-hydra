@@ -16,7 +16,7 @@ pub trait Secrets: Send + Sync {
 }
 
 fn failed(e: impl std::fmt::Display) -> crate::HttpError {
-    err(503, "keychain_failed", format!("Không dùng được Keychain của máy: {e}"))
+    err(503, "keychain_failed", format!("Can't use the system keychain: {e}"))
 }
 
 /// macOS Keychain, Windows Credential Manager, Linux Secret Service.
@@ -106,7 +106,7 @@ impl FileStore {
     }
     fn load(&self) -> Result<BTreeMap<String, String>> {
         match std::fs::read_to_string(&self.path) {
-            Ok(text) => serde_json::from_str(&text).map_err(|e| failed(format!("secrets.json hỏng: {e}"))),
+            Ok(text) => serde_json::from_str(&text).map_err(|e| failed(format!("secrets.json is corrupt: {e}"))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
             Err(e) => Err(failed(e)),
         }

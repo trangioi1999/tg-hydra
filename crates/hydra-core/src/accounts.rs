@@ -69,7 +69,7 @@ impl Accounts {
             a.name = a.kind.label().into();
         }
         if chars(&a.name) > 60 {
-            return Err(bad("Tên tài khoản dài quá 60 ký tự."));
+            return Err(bad("Account names can have up to 60 characters."));
         }
         let place = if a.id.is_empty() {
             None
@@ -78,18 +78,18 @@ impl Accounts {
         };
         let others = || self.0.iter().filter(|o| a.id.is_empty() || o.id != a.id);
         if others().any(|o| o.name.to_lowercase() == a.name.to_lowercase()) {
-            return Err(bad("Đã có tài khoản tên này."));
+            return Err(bad("An account with this name already exists."));
         }
         if a.kind != SignIn::ApiKey && others().any(|o| o.kind == a.kind) {
-            return Err(bad("Máy chỉ giữ một đăng nhập loại này, và nó đã có trong danh sách."));
+            return Err(bad("This sign-in is already in the list."));
         }
         match place {
             Some(i) if self.0[i].kind != a.kind => {
-                return Err(bad("Không đổi được loại đăng nhập. Hãy thêm tài khoản mới."));
+                return Err(bad("The sign-in type can't be changed. Add a new account."));
             }
-            None if self.0.len() >= MAX_ACCOUNTS => return Err(bad("Đã đủ 20 tài khoản.")),
+            None if self.0.len() >= MAX_ACCOUNTS => return Err(bad("Limit of 20 accounts reached.")),
             None if a.kind == SignIn::ApiKey && key.is_none_or(|k| k.trim().is_empty()) => {
-                return Err(bad("Hãy dán API key của tài khoản này."));
+                return Err(bad("Enter an API key for this account."));
             }
             None => a.id = uuid::Uuid::new_v4().simple().to_string(),
             Some(_) => {}
@@ -122,14 +122,14 @@ impl Accounts {
         seen.sort();
         seen.dedup();
         if seen.len() != self.0.len() || next.len() != self.0.len() {
-            return Err(err(409, "list_changed", "Danh sách tài khoản vừa thay đổi. Thử lại."));
+            return Err(err(409, "list_changed", "The account list just changed. Try again."));
         }
         self.0 = next;
         Ok(())
     }
 }
 fn not_found() -> crate::HttpError {
-    err(404, "account_missing", "Không tìm thấy tài khoản này.")
+    err(404, "account_missing", "Account not found.")
 }
 
 /// Saves an API key; an empty one removes it.
@@ -142,7 +142,7 @@ pub fn save_key(account: &Account, key: &str, secrets: &dyn Secrets) -> Result<(
         return Err(err(
             400,
             "invalid_key",
-            "API key không được có khoảng trắng hay ký tự lạ.",
+            "The API key can't contain spaces or special characters.",
         ));
     }
     secrets.set(&account.key_name(), key)

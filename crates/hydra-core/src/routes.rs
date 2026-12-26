@@ -119,18 +119,13 @@ pub fn gateway_secret(id: &str) -> String {
 impl Connections {
     fn proxy_entry(&self, id: &str) -> Result<ProxyEntry> {
         if id == SYSTEM {
-            return system_proxy().ok_or_else(|| {
-                err(
-                    502,
-                    "proxy_missing",
-                    "Máy này chưa đặt proxy hệ thống. Thêm proxy ở màn Kết nối.",
-                )
-            });
+            return system_proxy()
+                .ok_or_else(|| err(502, "proxy_missing", "No system proxy is set. Add one in Connect."));
         }
         let found = self.proxies.iter().find(|p| p.id == id);
         found
             .cloned()
-            .ok_or_else(|| err(502, "proxy_missing", "Chưa chọn proxy. Mở màn Kết nối để chọn."))
+            .ok_or_else(|| err(502, "proxy_missing", "No proxy selected. Choose one in Connect."))
     }
     pub fn route(&self) -> Result<Route> {
         self.route_for(self.mode)
@@ -138,7 +133,7 @@ impl Connections {
     pub fn route_for(&self, mode: Mode) -> Result<Route> {
         let mut route = Route {
             mode,
-            name: "Trực tiếp".into(),
+            name: "Direct".into(),
             ..Default::default()
         };
         match mode {
@@ -150,7 +145,7 @@ impl Connections {
             }
             Mode::Gateway => {
                 let g = self.gateways.iter().find(|g| g.id == self.gateway);
-                let g = g.ok_or_else(|| err(502, "gateway_missing", "Chưa chọn gateway. Mở màn Kết nối để chọn."))?;
+                let g = g.ok_or_else(|| err(502, "gateway_missing", "No gateway selected. Choose one in Connect."))?;
                 route.name = g.name.clone();
                 if !g.proxy.is_empty() {
                     route.proxy = Some(self.proxy_entry(&g.proxy)?);
@@ -211,20 +206,20 @@ impl Connections {
         e.url = e.url.strip_suffix("/v1").unwrap_or(&e.url).to_owned();
         let bad = |m: &str| err(400, "invalid_gateway", m);
         let url =
-            reqwest::Url::parse(&e.url).map_err(|_| bad("Địa chỉ gateway phải bắt đầu bằng https:// hoặc http://."))?;
+            reqwest::Url::parse(&e.url).map_err(|_| bad("The gateway URL must start with https:// or http://."))?;
         if !["http", "https"].contains(&url.scheme()) || url.host_str().is_none() {
-            return Err(bad("Địa chỉ gateway phải bắt đầu bằng https:// hoặc http://."));
+            return Err(bad("The gateway URL must start with https:// or http://."));
         }
         if !url.username().is_empty() || url.password().is_some() || url.query().is_some() {
             return Err(bad(
-                "Địa chỉ gateway không được chứa tài khoản hay tham số. Nhập token ở ô riêng.",
+                "The gateway URL can't contain a login or parameters. Enter the token separately.",
             ));
         }
         if is_loopback(url.host_str().unwrap_or_default()) && url.port_or_known_default() == Some(own_port) {
-            return Err(bad("Địa chỉ này chính là tg-hydra. Chọn gateway khác."));
+            return Err(bad("This is tg-hydra's own address. Choose another gateway."));
         }
         if !e.proxy.is_empty() && e.proxy != SYSTEM && !self.proxies.iter().any(|p| p.id == e.proxy) {
-            return Err(bad("Không tìm thấy proxy đã chọn cho gateway."));
+            return Err(bad("The proxy chosen for this gateway was not found."));
         }
         if e.name.trim().is_empty() {
             e.name = host_of(&e.url);
@@ -259,7 +254,7 @@ impl Connections {
             return Err(err(
                 409,
                 "in_use",
-                "Proxy này đang được dùng. Chọn cách kết nối khác trước khi xoá.",
+                "This proxy is in use. Switch mode before deleting it.",
             ));
         }
         self.proxies.retain(|p| p.id != id);
@@ -270,7 +265,7 @@ impl Connections {
             return Err(err(
                 409,
                 "in_use",
-                "Gateway này đang được dùng. Chọn cách kết nối khác trước khi xoá.",
+                "This gateway is in use. Switch mode before deleting it.",
             ));
         }
         self.gateways.retain(|g| g.id != id);
@@ -312,7 +307,7 @@ fn check_proxy_url(url: &str) -> Result<()> {
         err(
             400,
             "invalid_proxy",
-            "Địa chỉ proxy phải có dạng http://, https://, socks5:// hoặc socks5h://, ví dụ http://127.0.0.1:7890.",
+            "The proxy URL must start with http://, https://, socks5:// or socks5h://, e.g. http://127.0.0.1:7890.",
         )
     };
     let (scheme, rest) = url.split_once("://").ok_or_else(bad)?;
@@ -337,7 +332,7 @@ fn split_credentials(url: &str) -> Result<(String, String, Option<String>)> {
         percent_encoding::percent_decode_str(s)
             .decode_utf8()
             .map(|c| c.into_owned())
-            .map_err(|_| err(400, "invalid_proxy", "Tài khoản trong địa chỉ proxy không hợp lệ."))
+            .map_err(|_| err(400, "invalid_proxy", "Invalid login in the proxy URL."))
     };
     let (user, pass) = auth.split_once(':').map_or((auth, None), |(u, p)| (u, Some(p)));
     Ok((
@@ -371,6 +366,26 @@ fn no_proxy_list(list: &str) -> String {
     out.join(",")
 }
 
+/// Loads optional corporate root CA certificates from `TG_HYDRA_CA_CERT` (or `SSL_CERT_FILE` /
+/// `NODE_EXTRA_CA_CERTS`) on top of the operating system's native root store.
+fn extra_ca_certs() -> Vec<reqwest::Certificate> {
+    let path = ["TG_HYDRA_CA_CERT", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"]
+        .into_iter()
+        .find_map(|k| std::env::var_os(k).filter(|v| !v.is_empty()));
+    let Some(path) = path else { return Vec::new() };
+    let Ok(bytes) = std::fs::read(&path) else {
+        tracing::warn!("extra CA file could not be read: {:?}", path);
+        return Vec::new();
+    };
+    match reqwest::Certificate::from_pem_bundle(&bytes) {
+        Ok(certs) => certs,
+        Err(e) => {
+            tracing::warn!("extra CA PEM bundle invalid ({:?}): {e}", path);
+            Vec::new()
+        }
+    }
+}
+
 /// An HTTP client for this route. Without a proxy the system one is switched off too, so
 /// "Local" is really direct.
 pub fn client(proxy: Option<&ProxyEntry>, secrets: &dyn Secrets) -> Result<reqwest::Client> {
@@ -378,6 +393,9 @@ pub fn client(proxy: Option<&ProxyEntry>, secrets: &dyn Secrets) -> Result<reqwe
         .no_proxy()
         .connect_timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none());
+    for cert in extra_ca_certs() {
+        builder = builder.add_root_certificate(cert);
+    }
     if let Some(p) = proxy {
         let password = if p.has_password {
             secrets.get(&proxy_secret(&p.id))?
@@ -386,7 +404,7 @@ pub fn client(proxy: Option<&ProxyEntry>, secrets: &dyn Secrets) -> Result<reqwe
         };
         let url = with_credentials(&p.url, &p.username, password.as_deref());
         // The error is not shown: it can contain the address with its password.
-        let proxy = reqwest::Proxy::all(url).map_err(|_| err(400, "invalid_proxy", "Địa chỉ proxy không hợp lệ."))?;
+        let proxy = reqwest::Proxy::all(url).map_err(|_| err(400, "invalid_proxy", "Invalid proxy URL."))?;
         let skip = reqwest::NoProxy::from_string(&no_proxy_list(&p.no_proxy));
         builder = builder.proxy(proxy.no_proxy(skip));
     }
@@ -426,21 +444,21 @@ pub fn explain(e: &reqwest::Error, target: &str, proxy: Option<&ProxyEntry>) -> 
             return fail(
                 502,
                 "proxy_refused".into(),
-                format!("Proxy “{name}” không mở được đường tới {there}."),
+                format!("Proxy “{name}” couldn't reach {there}."),
             );
         }
         if low.contains("certificate") {
             return certificate(target, there);
         }
         let why = if e.is_timeout() {
-            "không phản hồi"
+            "is not responding"
         } else {
-            "không kết nối được"
+            "is unreachable"
         };
         return fail(
             502,
             "proxy_unreachable".into(),
-            format!("Proxy “{name}” {why}. Kiểm tra địa chỉ, cổng và proxy có đang chạy không."),
+            format!("Proxy “{name}” {why}. Check its address, port and that it's running."),
         );
     }
     if low.contains("certificate") {
@@ -448,23 +466,23 @@ pub fn explain(e: &reqwest::Error, target: &str, proxy: Option<&ProxyEntry>) -> 
     }
     if e.is_connect() {
         let why = if low.contains("dns") {
-            "Không phân giải được tên miền"
+            "DNS lookup failed"
         } else {
-            "Không kết nối được"
+            "Connection failed"
         };
         return fail(
             502,
             format!("{target}_unreachable"),
-            format!("{why} tới {there}. Kiểm tra mạng, hoặc đổi cách kết nối."),
+            format!("{why}: {there}. Check your network, or switch mode."),
         );
     }
     if e.is_timeout() {
-        return fail(504, "timeout".into(), format!("{there} không phản hồi kịp."));
+        return fail(504, "timeout".into(), format!("{there} took too long to respond."));
     }
     fail(
         502,
         format!("{target}_connection_lost"),
-        format!("Mất kết nối tới {there} giữa chừng."),
+        format!("Lost the connection to {there}."),
     )
 }
 fn certificate(target: &str, there: &str) -> HttpError {
@@ -472,7 +490,7 @@ fn certificate(target: &str, there: &str) -> HttpError {
         502,
         &format!("{target}_certificate"),
         format!(
-            "Chứng chỉ bảo mật khi nối tới {there} không được máy tin cậy. Nếu công ty bạn dùng chứng chỉ riêng, cài nó vào hệ điều hành."
+            "The certificate for {there} is not trusted. If your company uses its own, install it in the operating system."
         ),
     )
 }
@@ -480,7 +498,7 @@ pub fn proxy_auth(name: &str) -> HttpError {
     err(
         502,
         "proxy_auth",
-        format!("Proxy “{name}” đòi đăng nhập (407). Tài khoản hoặc mật khẩu proxy chưa đúng."),
+        format!("Proxy “{name}” requires a login (407). Check its username and password."),
     )
 }
 
@@ -496,7 +514,7 @@ fn found(url: String, no_proxy: String) -> Option<ProxyEntry> {
     let url = with_credentials(&url, &username, password.as_deref());
     Some(ProxyEntry {
         id: SYSTEM.into(),
-        name: "Proxy hệ thống".into(),
+        name: "System proxy".into(),
         url,
         no_proxy,
         ..Default::default()
@@ -605,12 +623,12 @@ pub fn system_proxy() -> Option<ProxyEntry> {
 /// A gateway from a pasted Claude Code `env` block (or a whole settings.json).
 pub fn gateway_from_env(text: &str) -> Result<(GatewayEntry, Option<String>)> {
     let bad = |m: &str| err(400, "invalid_gateway", m);
-    let v: Value = serde_json::from_str(text.trim()).map_err(|_| bad("Nội dung dán vào không phải JSON."))?;
+    let v: Value = serde_json::from_str(text.trim()).map_err(|_| bad("The pasted text is not JSON."))?;
     let env = v.get("env").unwrap_or(&v);
     let get = |k: &str| get_str(env, k).map(str::trim).unwrap_or_default().to_owned();
     let url = get("ANTHROPIC_BASE_URL");
     if url.is_empty() {
-        return Err(bad("Không thấy ANTHROPIC_BASE_URL trong JSON."));
+        return Err(bad("ANTHROPIC_BASE_URL not found in the JSON."));
     }
     let bearer = get("ANTHROPIC_AUTH_TOKEN");
     let api_key = get("ANTHROPIC_API_KEY");

@@ -43,7 +43,7 @@ impl Config {
         let _ = std::fs::remove_file(&temp);
         match linked {
             Ok(()) => Ok(config),
-            Err(_) if path.exists() => Self::load(dir)?.ok_or_else(|| io::Error::other("config.json biến mất")),
+            Err(_) if path.exists() => Self::load(dir)?.ok_or_else(|| io::Error::other("config.json is missing")),
             // File systems without hard links.
             Err(_) => config.save(dir).map(|()| config),
         }
@@ -52,7 +52,7 @@ impl Config {
         match std::fs::read_to_string(dir.join("config.json")) {
             Ok(text) => serde_json::from_str(&text)
                 .map(Some)
-                .map_err(|e| io::Error::other(format!("{} hỏng: {e}", dir.join("config.json").display()))),
+                .map_err(|e| io::Error::other(format!("{} is corrupt: {e}", dir.join("config.json").display()))),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         }
@@ -72,7 +72,7 @@ pub fn data_dir() -> io::Result<PathBuf> {
 pub fn home_dir() -> io::Result<PathBuf> {
     std::env::home_dir()
         .filter(|h| !h.as_os_str().is_empty())
-        .ok_or_else(|| io::Error::other("Không tìm thấy thư mục home."))
+        .ok_or_else(|| io::Error::other("Home folder not found."))
 }
 
 pub fn private_dir(dir: &Path) -> io::Result<()> {

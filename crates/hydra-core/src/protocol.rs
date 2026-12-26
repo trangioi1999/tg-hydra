@@ -359,18 +359,31 @@ fn or(text: String, fallback: &str) -> String {
     if text.is_empty() { fallback.to_owned() } else { text }
 }
 
+/// Matches `claude-<family>-...` to an enabled model of the same family (e.g. `claude-sonnet-5`
+/// or `claude-haiku-4.5` -> `claude-sonnet-5.5` / `claude-haiku-5.5`) when the exact version is
+/// not enabled.
+fn resolve_model(requested: &str, enabled: &[String]) -> Option<String> {
+    if enabled.iter().any(|m| model_id(m) == requested) {
+        return Some(requested.to_owned());
+    }
+    let family = ["claude-opus-", "claude-sonnet-", "claude-haiku-"]
+        .into_iter()
+        .find(|prefix| requested.starts_with(prefix))?;
+    enabled.iter().map(|m| model_id(m)).find(|m| m.starts_with(family))
+}
+
 pub fn prepare(body: &Value, mode: ApiMode, settings: &Settings) -> Result<Prepared> {
     let openai = mode == ApiMode::OpenAi;
     let messages = list(body, "messages");
     let (Some(raw_model), true) = (get_str(body, "model"), !messages.is_empty()) else {
         return invalid("A model and at least one message are required.");
     };
-    let model = model_id(raw_model);
-    if !settings.models.iter().any(|m| model_id(m) == model) {
+    let requested = model_id(raw_model);
+    let Some(model) = resolve_model(&requested, &settings.models) else {
         return invalid(format!(
-            "Model {model} chưa được bật. Thêm nó trong Cài đặt, mục Model."
+            "Model {requested} is not enabled. Add it in Settings, under Models."
         ));
-    }
+    };
     if body.get("stream").is_some_and(|s| !s.is_boolean()) {
         return invalid("stream must be boolean.");
     }
@@ -802,7 +815,7 @@ mod tests {
         json!({ "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": data } })
     }
     fn prepared(mode: ApiMode, messages: Value) -> Prepared {
-        let body = json!({ "model": "claude-sonnet-4-5", "messages": messages,
+        let body = json!({ "model": "claude-sonnet-5-5", "messages": messages,
             "tools": if mode == ApiMode::Anthropic { json!([{ "name": "Shot", "input_schema": { "type": "object" } }]) } else { json!([]) } });
         prepare(&body, mode, &Settings::default()).unwrap()
     }
@@ -917,5 +930,23 @@ mod tests {
     #[test]
     fn a_context_size_suffix_is_not_part_of_the_model() {
         assert_eq!(model_id("claude-opus-4-7[1m]"), "claude-opus-4.7");
+    }
+
+    #[test]
+    fn older_or_short_claude_models_map_to_enabled_5_5_family() {
+        let s = Settings::default();
+        assert_eq!(
+            resolve_model("claude-sonnet-5", &s.models).as_deref(),
+            Some("claude-sonnet-5.5")
+        );
+        assert_eq!(
+            resolve_model("claude-haiku-4.5", &s.models).as_deref(),
+            Some("claude-haiku-5.5")
+        );
+        assert_eq!(
+            resolve_model("claude-opus-4.6", &s.models).as_deref(),
+            Some("claude-opus-5.5")
+        );
+        assert_eq!(resolve_model("unknown-model", &s.models), None);
     }
 }

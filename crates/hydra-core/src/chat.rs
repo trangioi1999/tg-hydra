@@ -283,7 +283,7 @@ pub async fn chat(app: Arc<App>, incoming: Incoming) -> Response {
     tokio::spawn(serve(app, incoming, head_tx, body_tx));
     let (status, headers) = head_rx.await.unwrap_or((500, HeaderMap::new()));
     if status == 500 && headers.is_empty() {
-        let body = error_body(mode, &err(500, "internal_error", "Lỗi nội bộ của tg-hydra."), None);
+        let body = error_body(mode, &err(500, "internal_error", "tg-hydra internal error."), None);
         return Response::builder().status(500).body(body.into()).unwrap_or_default();
     }
     let stream = futures_util::StreamExt::map(tokio_stream::wrappers::ReceiverStream::new(body_rx), |b| {
@@ -327,16 +327,16 @@ async fn serve(app: Arc<App>, incoming: Incoming, head: oneshot::Sender<Head>, b
                 return Err(err(
                     429,
                     "too_many_running",
-                    "Quá nhiều yêu cầu cùng lúc. Thử lại sau giây lát.",
+                    "Too many requests at once. Try again shortly.",
                 ));
             }
             run(&app, &settings, &mut rec, &mut out, incoming).await
         };
         tokio::select! {
             r = flow => r,
-            () = cancel.cancelled() => Err(err(499, "cancelled", "Yêu cầu đã bị dừng từ tg-hydra.")),
-            () = gone.closed() => Err(err(499, "client_disconnect", "Phía gọi đã ngắt kết nối.")),
-            () = tokio::time::sleep(MAX_REQUEST) => Err(err(504, "timeout", "Yêu cầu chạy quá 30 phút.")),
+            () = cancel.cancelled() => Err(err(499, "cancelled", "Request stopped from tg-hydra.")),
+            () = gone.closed() => Err(err(499, "client_disconnect", "The client disconnected.")),
+            () = tokio::time::sleep(MAX_REQUEST) => Err(err(504, "timeout", "Request ran longer than 30 minutes.")),
         }
     };
     let id = rec.id.clone();
@@ -406,14 +406,17 @@ async fn run(app: &Arc<App>, s: &Settings, rec: &mut Record, out: &mut Out, inco
         err(
             413,
             "body_too_large",
-            format!("Yêu cầu lớn hơn {} MiB. Tăng giới hạn trong Cài đặt.", s.body_limit_mib),
+            format!(
+                "Request is larger than {} MiB. Raise the limit in Settings.",
+                s.body_limit_mib
+            ),
         )
     })?;
     if let Some(c) = &mut rec.capture {
         c.set_request(&String::from_utf8_lossy(&body));
     }
     let mut raw: Value =
-        serde_json::from_slice(&body).map_err(|_| err(400, "invalid_json", "Yêu cầu không phải JSON hợp lệ."))?;
+        serde_json::from_slice(&body).map_err(|_| err(400, "invalid_json", "The request is not valid JSON."))?;
     let session = detect_session(&incoming.headers, &raw);
     let agent = detect_agent(&raw);
     let model = get_str(&raw, "model")
@@ -431,7 +434,7 @@ async fn run(app: &Arc<App>, s: &Settings, rec: &mut Record, out: &mut Out, inco
     )?;
     app.publish(&rec.id);
     if !s.enabled {
-        return Err(err(503, "paused", "tg-hydra đang tạm dừng. Bật lại trong Cài đặt."));
+        return Err(err(503, "paused", "tg-hydra is paused. Resume it in Settings."));
     }
     let route = route?;
     app.rate_limit(s.requests_per_minute)?;
@@ -447,18 +450,23 @@ async fn run(app: &Arc<App>, s: &Settings, rec: &mut Record, out: &mut Out, inco
         };
         return forward(app, s, rec, out, &route, gateway, request, raw).await;
     }
-    if auto_mode_target(&model, agent.as_deref(), s) {
-        raw["model"] = json!(s.auto_mode_model);
-        rec.optimizations.push("auto_mode_model".into());
+    if let Some((target, opt)) = routed_model(&model, agent.as_deref(), s) {
+        raw["model"] = json!(target);
+        rec.optimizations.push(opt.into());
     }
     let prepared = prepare(&raw, incoming.mode, s)?;
     kiro(app, s, rec, out, &route, incoming.mode, prepared, session, agent).await
 }
 
-/// Claude Code's auto-mode classifier can use a cheaper model that is also enabled.
-fn auto_mode_target(model: &str, agent: Option<&str>, s: &Settings) -> bool {
-    let id = model_id(&s.auto_mode_model);
-    agent == Some("auto-mode") && s.models.iter().any(|m| model_id(m) == id) && model_id(model) != id
+/// Claude Code's auto-mode classifier and background side calls can use a cheaper enabled model.
+fn routed_model<'a>(model: &str, agent: Option<&str>, s: &'a Settings) -> Option<(&'a str, &'static str)> {
+    let (chosen, tag) = match agent {
+        Some("auto-mode") if !s.auto_mode_model.is_empty() => (s.auto_mode_model.as_str(), "auto_mode_model"),
+        Some("background") if !s.background_model.is_empty() => (s.background_model.as_str(), "background_model"),
+        _ => return None,
+    };
+    let id = model_id(chosen);
+    (s.models.iter().any(|m| model_id(m) == id) && model_id(model) != id).then_some((chosen, tag))
 }
 
 fn stream_headers(mut headers: Headers) -> Headers {
@@ -551,7 +559,13 @@ async fn kiro(
         let clock = std::time::Instant::now();
         let held = timeout(QUEUE_MAX, app.locks.acquire(&format!("session\n{session}\n{thread}")))
             .await
-            .map_err(|_| err(409, "session_busy", "Yêu cầu khác của phiên Claude này vẫn đang chạy."))?;
+            .map_err(|_| {
+                err(
+                    409,
+                    "session_busy",
+                    "Another request in this Claude session is still running.",
+                )
+            })?;
         rec.held.push(held);
         let ms = clock.elapsed().as_millis() as i64;
         rec.trace(|t| t.end("queue", "done", Some(&format!("{ms} ms"))));
@@ -679,7 +693,7 @@ fn silent(who: &str, s: &Settings) -> HttpError {
     err(
         504,
         "timeout",
-        format!("{who} không gửi gì trong {} giây.", s.timeout_seconds),
+        format!("{who} sent nothing for {} seconds.", s.timeout_seconds),
     )
 }
 
@@ -731,7 +745,7 @@ impl<'a> KiroReader<'a> {
             };
             self.bytes += chunk.len();
             if self.bytes > MAX_OUTPUT {
-                return Err(err(502, "output_limit", "Câu trả lời của Kiro lớn hơn 16 MiB."));
+                return Err(err(502, "output_limit", "Kiro's reply is larger than 16 MiB."));
             }
             for event in self.decoder.feed(&chunk)? {
                 let delta = result.accept(&event)?;
@@ -821,7 +835,7 @@ async fn summarize(app: &Arc<App>, link: &Link<'_>, transcript: String) -> Optio
         .insert_request(&rec.id, rec.started, "internal:compact", "tg-hydra")
         .and_then(|()| {
             let mode = connections.mode.name().to_owned();
-            let route = link.proxy.map_or("Trực tiếp", |p| &p.name).to_owned();
+            let route = link.proxy.map_or("Direct", |p| &p.name).to_owned();
             app.db.update_request(
                 &rec.id,
                 vec![("model", model.into()), ("mode", mode.into()), ("route", route.into())],
@@ -852,13 +866,13 @@ async fn summarize(app: &Arc<App>, link: &Link<'_>, transcript: String) -> Optio
         while reader.next(rec.result()).await?.is_some() {}
         let text = rec.result().text.trim().to_owned();
         if text.is_empty() {
-            return Err(err(502, "empty_summary", "Kiro trả về bản tóm tắt rỗng."));
+            return Err(err(502, "empty_summary", "Kiro returned an empty summary."));
         }
         Ok(text)
     };
     let result = tokio::select! {
         r = work => r,
-        () = cancel.cancelled() => Err(err(499, "cancelled", "Bản tóm tắt đã bị dừng từ tg-hydra.")),
+        () = cancel.cancelled() => Err(err(499, "cancelled", "Summary stopped from tg-hydra.")),
     };
     let rec = guard.rec.take()?;
     match result {
@@ -885,7 +899,7 @@ impl Drop for Unfinished {
                 &self.settings,
                 499,
                 Some("cancelled"),
-                Some("Yêu cầu chính đã dừng."),
+                Some("The main request stopped."),
             );
         }
     }
@@ -972,7 +986,7 @@ pub fn gateway_request(
         return Err(err(
             508,
             "gateway_loop",
-            "Gateway này chuyển yêu cầu ngược lại tg-hydra. Chọn gateway khác.",
+            "This gateway points back to tg-hydra. Choose another.",
         ));
     }
     let query = f.query.map(|q| format!("?{q}")).unwrap_or_default();
@@ -1067,7 +1081,7 @@ async fn forward(
         if !streaming {
             whole.extend_from_slice(&chunk);
             if whole.len() > MAX_OUTPUT {
-                return Err(err(502, "output_limit", "Câu trả lời của gateway lớn hơn 16 MiB."));
+                return Err(err(502, "output_limit", "The gateway's reply is larger than 16 MiB."));
             }
             continue;
         }
@@ -1080,7 +1094,7 @@ async fn forward(
             return Err(err(
                 502,
                 "incomplete_stream",
-                "Gateway đóng kết nối trước khi trả lời xong.",
+                "The gateway closed the connection before finishing.",
             ));
         }
         return Ok(Done {
@@ -1096,7 +1110,7 @@ async fn forward(
             err(
                 502,
                 "gateway_bad_answer",
-                "Gateway trả về nội dung không phải JSON. Kiểm tra địa chỉ gateway.",
+                "The gateway's reply is not JSON. Check its URL.",
             )
         })?;
         read_usage(&v, rec.result());
@@ -1111,9 +1125,9 @@ async fn forward(
             .map(|d| format!(": {}", crate::protocol::head(d, 300)))
             .unwrap_or_default();
         let what = match status {
-            401 | 403 => "Gateway không nhận token".to_owned(),
-            404 => "Gateway không có địa chỉ này".to_owned(),
-            _ => "Gateway trả lỗi".to_owned(),
+            401 | 403 => "Gateway rejected the token".to_owned(),
+            404 => "Gateway URL not found".to_owned(),
+            _ => "Gateway error".to_owned(),
         };
         (
             Some(format!("gateway_http_{status}")),
@@ -1133,9 +1147,9 @@ pub async fn count_tokens(app: &Arc<App>, incoming: Incoming) -> Result<Value> {
     let s = app.settings();
     let limit = s.body_limit_mib as usize * 1024 * 1024;
     let body = axum::body::to_bytes(incoming.body, limit).await;
-    let body = body.map_err(|_| err(413, "body_too_large", "Yêu cầu quá lớn."))?;
+    let body = body.map_err(|_| err(413, "body_too_large", "Request too large."))?;
     let raw: Value =
-        serde_json::from_slice(&body).map_err(|_| err(400, "invalid_json", "Yêu cầu không phải JSON hợp lệ."))?;
+        serde_json::from_slice(&body).map_err(|_| err(400, "invalid_json", "The request is not valid JSON."))?;
     let route = app.connections().route()?;
     if let Some(g) = &route.gateway {
         let client = app.client(route.proxy.as_ref())?;

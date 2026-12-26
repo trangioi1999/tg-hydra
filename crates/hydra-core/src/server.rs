@@ -51,15 +51,15 @@ fn ok(v: impl serde::Serialize) -> Result<Response> {
 }
 async fn body(request: Request) -> Result<Value> {
     let bytes = axum::body::to_bytes(request.into_body(), API_BODY).await;
-    let bytes = bytes.map_err(|_| err(413, "body_too_large", "Nội dung quá lớn."))?;
+    let bytes = bytes.map_err(|_| err(413, "body_too_large", "Content too large."))?;
     if bytes.is_empty() {
         return Ok(json!({}));
     }
-    let v: Value = serde_json::from_slice(&bytes).map_err(|_| err(400, "invalid_json", "Nội dung không phải JSON."))?;
+    let v: Value = serde_json::from_slice(&bytes).map_err(|_| err(400, "invalid_json", "Content is not JSON."))?;
     if v.is_object() {
         Ok(v)
     } else {
-        Err(err(400, "invalid_json", "Nội dung phải là một đối tượng JSON."))
+        Err(err(400, "invalid_json", "Content must be a JSON object."))
     }
 }
 
@@ -101,13 +101,13 @@ async fn guard(State(app): Shared, request: Request, next: Next) -> Response {
     let refusal =
         |status, code: &str, message: &str| reply(status, error_body(mode, &err(status, code, message), None));
     if !own_host(text(h, "host"), app.config.port) {
-        return refusal(403, "bad_host", "Địa chỉ truy cập không được phép.");
+        return refusal(403, "bad_host", "This address is not allowed.");
     }
     if h.contains_key("origin") {
-        return refusal(403, "bad_origin", "tg-hydra không nhận yêu cầu từ trang web.");
+        return refusal(403, "bad_origin", "tg-hydra doesn't accept requests from web pages.");
     }
     if path != "/health" && !has_key(h, &app.config.key) {
-        return refusal(401, "unauthorized", "Sai khoá của tg-hydra. Chạy lại: tg-hydra setup");
+        return refusal(401, "unauthorized", "Wrong tg-hydra key. Run again: tg-hydra setup");
     }
     if path.starts_with("/api/") {
         app.touch();
@@ -124,7 +124,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/chat/completions", post(completions))
         .route(
             "/v1/{*rest}",
-            any(|| async { missing("Chỉ hỗ trợ /v1/models, /v1/messages và /v1/chat/completions.") }),
+            any(|| async { missing("Only /v1/models, /v1/messages and /v1/chat/completions are supported.") }),
         )
         .route("/api/overview", get(overview))
         .route("/api/sessions", get(sessions))
@@ -146,8 +146,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/connections/gateways/{id}", axum::routing::delete(delete_gateway))
         .route("/api/connections/test", post(test_connection))
         .route("/api/desktop", get(desktop).put(use_desktop))
+        .route("/api/port", axum::routing::put(change_port))
         .route("/api/shutdown", post(shutdown))
-        .fallback(any(|| async { missing("Không có địa chỉ này.") }))
+        .fallback(any(|| async { missing("Address not found.") }))
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app)
 }
@@ -255,7 +256,7 @@ async fn count(State(app): Shared, request: Request) -> Response {
 
 fn period(q: &HashMap<String, String>) -> Result<(crate::period::Range, i64)> {
     let tz = q.get("tz").map_or(Ok(0), |t| t.parse::<i64>());
-    let tz = tz.map_err(|_| err(400, "invalid_range", "Múi giờ không hợp lệ."))?;
+    let tz = tz.map_err(|_| err(400, "invalid_range", "Invalid time zone."))?;
     let period = q.get("period").map_or("week", String::as_str);
     Ok((range(period, q.get("anchor").map(String::as_str), tz, now_ms())?, tz))
 }
@@ -272,6 +273,9 @@ async fn overview(State(app): Shared, Query(q): Params) -> Result<Response> {
         "month": db.totals(month.from, month.to)?,
         "byProvider": db.grouped(r.from, r.to, "provider")?,
         "models": db.grouped(r.from, r.to, "model")?,
+        "hourly": db.hourly(r.from, r.to)?,
+        // The last 53 weeks, whatever the period.
+        "days": db.daily(today.to - 53 * 7 * 86_400_000, today.to, tz)?,
         "clients": db.grouped(r.from, r.to, "client")?,
         "active": lock(&app.running).len(),
         "settings": app.settings(),
@@ -301,7 +305,7 @@ async fn requests(State(app): Shared, Query(q): Params) -> Result<Response> {
         let n = q.get(k).map_or(Ok(or), |v| v.parse::<i64>());
         n.ok()
             .filter(|n| ok.contains(n))
-            .ok_or_else(|| err(400, "invalid_page", "Trang không hợp lệ."))
+            .ok_or_else(|| err(400, "invalid_page", "Invalid page."))
     };
     let (page, size) = (number("page", 1, 1..=10_000)?, number("pageSize", 10, 1..=100)?);
     let f = filter(&q)?;
@@ -315,7 +319,7 @@ async fn requests(State(app): Shared, Query(q): Params) -> Result<Response> {
     )
 }
 async fn detail(State(app): Shared, Path(id): Path<String>, Query(q): Params) -> Result<Response> {
-    let mut row = app.db.request(&id)?.ok_or_else(|| missing("Không có yêu cầu này."))?;
+    let mut row = app.db.request(&id)?.ok_or_else(|| missing("Request not found."))?;
     let saved = row.as_object_mut().and_then(|r| r.shift_remove("steps"));
     let running = lock(&app.running).get(&id).cloned();
     let since = q.get("since").and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -331,14 +335,14 @@ async fn detail(State(app): Shared, Path(id): Path<String>, Query(q): Params) ->
 async fn cancel(State(app): Shared, Path(id): Path<String>) -> Result<Response> {
     let running = lock(&app.running).get(&id).cloned();
     running
-        .ok_or_else(|| err(409, "not_running", "Yêu cầu này đã xong."))?
+        .ok_or_else(|| err(409, "not_running", "This request has already finished."))?
         .cancel
         .cancel();
     ok(json!({ "ok": true }))
 }
 async fn clear(State(app): Shared, Query(q): Params) -> Result<Response> {
     let before = q.get("before").map(|b| b.parse::<i64>()).transpose();
-    let before = before.map_err(|_| err(400, "invalid_filter", "Thời điểm không hợp lệ."))?;
+    let before = before.map_err(|_| err(400, "invalid_filter", "Invalid time."))?;
     ok(json!({ "deleted": app.db.clear_history(before)? }))
 }
 async fn export(State(app): Shared, Query(q): Params) -> Result<Response> {
@@ -348,7 +352,7 @@ async fn export(State(app): Shared, Query(q): Params) -> Result<Response> {
         return Err(err(
             400,
             "export_too_large",
-            "Quá 5000 dòng. Chọn khoảng ngắn hơn hoặc lọc bớt.",
+            "Over 5000 rows. Choose a shorter range or add a filter.",
         ));
     }
     let columns = [
@@ -419,8 +423,13 @@ async fn logs(State(app): Shared, Query(q): Params) -> Result<impl IntoResponse>
         .and_then(|t| t.parse::<i64>().ok())
         .unwrap_or(100)
         .clamp(0, 500);
-    app.viewers.fetch_add(1, Ordering::Relaxed);
-    let viewer = Viewer(app.clone());
+    // The app follows the log even while its window is closed, which is not use: it says so
+    // with `passive`, and reports use itself while the window is open.
+    let viewer = (!q.contains_key("passive")).then(|| {
+        app.viewers.fetch_add(1, Ordering::Relaxed);
+        Viewer(app.clone())
+    });
+    let shutdown = app.shutdown.clone();
     // Subscribed before reading, so nothing falls between the two.
     let mut events = app.events.subscribe();
     let all = Filter {
@@ -436,11 +445,12 @@ async fn logs(State(app): Shared, Query(q): Params) -> Result<impl IntoResponse>
             }
         }
         let _ = tx.send(json!({ "type": "ready" })).await;
+        let _viewer = viewer;
         loop {
             let event = tokio::select! {
                 e = events.recv() => e,
                 () = tx.closed() => break,
-                () = viewer.0.shutdown.cancelled() => break,
+                () = shutdown.cancelled() => break,
             };
             match event {
                 Ok(v) => {
@@ -488,7 +498,7 @@ fn claude_error(e: std::io::Error) -> HttpError {
     err(
         500,
         "claude_settings",
-        format!("Không sửa được cài đặt của Claude Code: {e}"),
+        format!("Couldn't update Claude Code's settings: {e}"),
     )
 }
 
@@ -507,7 +517,7 @@ async fn desktop(State(app): Shared) -> Result<Response> {
 async fn use_desktop(State(app): Shared, request: Request) -> Result<Response> {
     let v = body(request).await?;
     let on = v.get("on").and_then(Value::as_bool);
-    let on = on.ok_or_else(|| err(400, "invalid_request", "Cần on là true hoặc false."))?;
+    let on = on.ok_or_else(|| err(400, "invalid_request", "on must be true or false."))?;
     let app2 = app.clone();
     blocking(move || {
         if on {
@@ -521,13 +531,69 @@ async fn use_desktop(State(app): Shared, request: Request) -> Result<Response> {
     desktop(State(app)).await
 }
 
+/// `{"port": 8000}`: saves the new port, refreshes Claude Code & Claude Desktop configs if
+/// connected, and stops this server so the watcher starts it on the new port. All or nothing:
+/// when a program cannot be pointed at the new port, everything goes back to the old one.
+/// Refused while requests are running, unless `"force": true`.
+async fn change_port(State(app): Shared, request: Request) -> Result<Response> {
+    let v = body(request).await?;
+    let port = v
+        .get("port")
+        .and_then(Value::as_u64)
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|&p| p >= 1024)
+        .ok_or_else(|| err(400, "invalid_port", "The port must be from 1024 to 65535."))?;
+    if port == app.config.port {
+        return ok(json!({ "port": port, "restarting": false }));
+    }
+    let running = lock(&app.running).len();
+    if running > 0 && v.get("force") != Some(&json!(true)) {
+        return Err(err(409, "busy", format!("Requests in progress: {running}.")));
+    }
+    let app2 = app.clone();
+    blocking(move || {
+        // Verify the target port is available before saving.
+        std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
+            .map_err(|_| err(409, "port_busy", format!("Port {port} is used by another program.")))?;
+        let mut next = app2.config.clone();
+        next.port = port;
+        let models = app2.settings().models;
+        let claude = crate::claude::connected(&app2.dir, &app2.config);
+        let desktop = crate::desktop::wanted(&app2.dir);
+        let point_at = |config: &crate::config::Config| -> Result<()> {
+            config
+                .save(&app2.dir)
+                .map_err(|e| err(500, "config_save", format!("Couldn't save config.json: {e}")))?;
+            if claude {
+                crate::lifecycle::connect_claude(&app2.dir, config, &models).map_err(claude_error)?;
+            }
+            if desktop {
+                crate::lifecycle::connect_desktop(&app2.dir, config, &models).map_err(desktop_error)?;
+            }
+            Ok(())
+        };
+        point_at(&next).inspect_err(|_| {
+            if let Err(e) = point_at(&app2.config) {
+                tracing::warn!("port change undone in part: {}", e.message);
+            }
+        })
+    })
+    .await?;
+    let shutdown = app.shutdown.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        shutdown.cancel();
+    });
+    ok(json!({ "port": port, "restarting": true }))
+}
+
 async fn kiro(State(app): Shared) -> Result<Response> {
     let accounts = app.accounts().0;
     let list: Vec<AccountStatus> = blocking(move || Ok(accounts.iter().map(|a| app.kiro.status(a)).collect())).await?;
     let mut on = list.iter().filter(|a| !a.account.off).peekable();
     // One account that can be used is enough.
     let problem = match on.peek() {
-        None => Some("Chưa có tài khoản Kiro nào được bật.".to_owned()),
+        None => Some("No Kiro account is on.".to_owned()),
         Some(first) => {
             let first = first.problem.clone();
             first.filter(|_| on.all(|a| a.problem.is_some()))
@@ -540,7 +606,7 @@ async fn kiro(State(app): Shared) -> Result<Response> {
 async fn save_kiro(State(app): Shared, request: Request) -> Result<Response> {
     let v = body(request).await?;
     let key = get_str(&v, "apiKey")
-        .ok_or_else(|| err(400, "invalid_request", "Thiếu apiKey."))?
+        .ok_or_else(|| err(400, "invalid_request", "apiKey is missing."))?
         .to_owned();
     let app2 = app.clone();
     blocking(move || {
@@ -632,6 +698,7 @@ async fn use_connection(State(app): Shared, request: Request) -> Result<Response
         Some("off") => {
             let dir = app.dir.clone();
             blocking(move || crate::claude::disconnect(&dir).map_err(claude_error)).await?;
+            app.connections_changed();
             return connections(State(app)).await;
         }
         Some("local") => Mode::Local,
@@ -641,7 +708,7 @@ async fn use_connection(State(app): Shared, request: Request) -> Result<Response
             return Err(err(
                 400,
                 "invalid_mode",
-                "Cách kết nối phải là local, proxy, gateway hoặc off.",
+                "The mode must be local, proxy, gateway or off.",
             ));
         }
     };
@@ -662,12 +729,13 @@ async fn use_connection(State(app): Shared, request: Request) -> Result<Response
         })
         .await?;
     }
+    app.connections_changed();
     connections(State(app)).await
 }
 
 fn entry<T: serde::de::DeserializeOwned>(v: &Value) -> Result<T> {
     serde_json::from_value(v.get("entry").cloned().unwrap_or(json!({})))
-        .map_err(|e| err(400, "invalid_request", format!("Dữ liệu không hợp lệ: {e}")))
+        .map_err(|e| err(400, "invalid_request", format!("Invalid data: {e}")))
 }
 /// `{"entry": ProxyEntry, "password": null | "" | "…"}`
 async fn save_proxy(State(app): Shared, request: Request) -> Result<Response> {
@@ -718,7 +786,7 @@ struct TestRequest {
 /// Checks one way out without sending a prompt, and keeps the result on its entry.
 async fn test_connection(State(app): Shared, request: Request) -> Result<Response> {
     let t: TestRequest = serde_json::from_value(body(request).await?)
-        .map_err(|_| err(400, "invalid_request", "Cần kind là local, proxy hoặc gateway."))?;
+        .map_err(|_| err(400, "invalid_request", "kind must be local, proxy or gateway."))?;
     let mut c = app.connections();
     let mut models = None;
     let clock = Instant::now();
@@ -766,7 +834,7 @@ async fn test_connection(State(app): Shared, request: Request) -> Result<Respons
 fn plan(u: &crate::kiro::Usage) -> String {
     let c = &u.credits[0];
     format!(
-        "{} · đã dùng {:.1}/{:.0} credit",
+        "{} · {:.1}/{:.0} credits used",
         u.plan.as_deref().unwrap_or("Kiro"),
         c.used,
         c.limit
@@ -791,16 +859,13 @@ async fn test_proxy(app: &App, route: &routes::Route) -> Result<String> {
         (500.., Some(p)) if !https => Err(err(
             502,
             "proxy_refused",
-            format!("Proxy “{}” trả lỗi HTTP {status}.", p.name),
+            format!("Proxy “{}” returned HTTP {status}.", p.name),
         )),
-        _ => Ok("Tới được Kiro qua proxy này".into()),
+        _ => Ok("Kiro is reachable through this proxy".into()),
     }
 }
 async fn test_gateway(app: &App, route: &routes::Route) -> Result<(String, Option<Vec<String>>)> {
-    let g = route
-        .gateway
-        .as_ref()
-        .ok_or_else(|| missing("Không tìm thấy gateway."))?;
+    let g = route.gateway.as_ref().ok_or_else(|| missing("Gateway not found."))?;
     let request = app
         .client(route.proxy.as_ref())?
         .get(format!("{}/v1/models", g.url))
@@ -816,19 +881,19 @@ async fn test_gateway(app: &App, route: &routes::Route) -> Result<(String, Optio
             return Err(err(
                 502,
                 "gateway_token",
-                format!("Gateway không nhận token (HTTP {status})."),
+                format!("Gateway rejected the token (HTTP {status})."),
             ));
         }
         (200, _) => {}
-        (404 | 405, _) => return Ok(("Gateway có trả lời nhưng không cho xem danh sách model".into(), None)),
-        _ => return Err(err(502, "gateway_error", format!("Gateway trả lỗi HTTP {status}."))),
+        (404 | 405, _) => return Ok(("The gateway responds but doesn't list its models".into(), None)),
+        _ => return Err(err(502, "gateway_error", format!("Gateway error: HTTP {status}."))),
     }
     let v: Value = r.json().await.unwrap_or_default();
     if v.get("data").is_none_or(|d| !d.is_array()) {
         return Err(err(
             502,
             "gateway_bad_answer",
-            "Địa chỉ này trả lời, nhưng không giống gateway tương thích Anthropic.",
+            "This address responds, but not like an Anthropic-compatible gateway.",
         ));
     }
     let models: Vec<String> = list(&v, "data")
@@ -845,7 +910,7 @@ async fn shutdown(State(app): Shared, request: Request) -> Result<Response> {
     let v = body(request).await?;
     let running = lock(&app.running).len();
     if v.get("ifIdle") == Some(&json!(true)) && running > 0 {
-        return Err(err(409, "busy", format!("Đang có {running} yêu cầu chạy.")));
+        return Err(err(409, "busy", format!("Requests in progress: {running}.")));
     }
     let stop = app.shutdown.clone();
     tokio::spawn(async move {

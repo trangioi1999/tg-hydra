@@ -32,8 +32,14 @@ fn headers(v: &Value) -> HeaderMap {
         })
         .collect()
 }
+fn golden_settings() -> Settings {
+    Settings {
+        models: vec!["claude-sonnet-4.5".into(), "claude-haiku-4.5".into()],
+        ..Settings::default()
+    }
+}
 fn conversation(body: &Value) -> Conversation {
-    prepare(body, ApiMode::Anthropic, &Settings::default())
+    prepare(body, ApiMode::Anthropic, &golden_settings())
         .unwrap()
         .conversation
 }
@@ -42,7 +48,7 @@ fn conversation(body: &Value) -> Conversation {
 fn requests_become_the_same_kiro_payload() {
     for case in golden()["prepare"].as_array().unwrap() {
         let name = &case["name"];
-        let mut settings = serde_json::to_value(Settings::default()).unwrap();
+        let mut settings = serde_json::to_value(golden_settings()).unwrap();
         for (k, v) in case["over"].as_object().unwrap() {
             settings[k] = v.clone();
         }

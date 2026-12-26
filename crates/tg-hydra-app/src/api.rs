@@ -42,17 +42,17 @@ impl Api {
 fn raw(config: &Config, method: &str, path: &str, body: &str) -> Result<String, String> {
     let wait = Duration::from_secs(60);
     let (status, text) = lifecycle::call(config.port, method, path, &config.key, body, wait)
-        .map_err(|e| format!("Không gọi được server trên máy: {e}"))?;
+        .map_err(|e| format!("Can't reach the local server: {e}"))?;
     if status < 300 {
         return Ok(text);
     }
     let v: Value = serde_json::from_str(&text).unwrap_or_default();
     let message = v.pointer("/error/message").and_then(Value::as_str);
-    Err(message.map_or_else(|| format!("Server trả lỗi HTTP {status}."), str::to_owned))
+    Err(message.map_or_else(|| format!("Server error: HTTP {status}."), str::to_owned))
 }
 fn call(config: &Config, method: &str, path: &str, body: Option<Value>) -> Answer {
     let text = raw(config, method, path, &body.map(|b| b.to_string()).unwrap_or_default())?;
-    serde_json::from_str(&text).map_err(|e| format!("Server trả lời không đọc được: {e}"))
+    serde_json::from_str(&text).map_err(|e| format!("Can't read the server's reply: {e}"))
 }
 
 /// What the background thread tells the window.
@@ -63,6 +63,8 @@ pub enum Event {
     Down(String),
     /// The log stream (re)started: older rows are about to come again.
     Row(Value),
+    /// The way out was changed, maybe by the command line.
+    Connections,
 }
 
 /// Starts the server, follows its log, and notices when it goes away or comes back.
@@ -95,10 +97,12 @@ pub fn watch(dir: PathBuf, ctx: egui::Context) -> (Receiver<Event>, Sender<()>) 
                     config: config.clone(),
                     ctx: ctx.clone(),
                 }));
-                let _ = lifecycle::follow(&config, 300, |v| {
-                    v["type"] != "request" || send(Event::Row(v["request"].clone()))
+                let _ = lifecycle::follow(&config, 300, true, |v| match v["type"].as_str() {
+                    Some("request") => send(Event::Row(v["request"].clone())),
+                    Some("connections") => send(Event::Connections),
+                    _ => true,
                 });
-                if !send(Event::Down("Server đã dừng.".into())) {
+                if !send(Event::Down("Server stopped.".into())) {
                     return;
                 }
             }
@@ -130,7 +134,7 @@ fn ensure(dir: &Path) -> Result<(), String> {
     std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
     let out = command
         .output()
-        .map_err(|e| format!("Không chạy được {}: {e}", program.display()))?;
+        .map_err(|e| format!("Can't run {}: {e}", program.display()))?;
     if out.status.success() {
         return Ok(());
     }

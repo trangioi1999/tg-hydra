@@ -15,7 +15,7 @@ pub struct Range {
 
 /// `anchor`: YYYY-MM-DD, today when absent. `tz`: minutes east of UTC.
 pub fn range(period: &str, anchor: Option<&str>, tz: i64, now: i64) -> Result<Range> {
-    let bad = || err(400, "invalid_range", "Khoảng thời gian không hợp lệ.");
+    let bad = || err(400, "invalid_range", "Invalid time range.");
     if !(-840..=840).contains(&tz) {
         return Err(bad());
     }

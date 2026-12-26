@@ -18,7 +18,7 @@ pub fn err(status: u16, code: &str, message: impl Into<String>) -> HttpError {
 }
 
 pub fn internal(e: impl std::fmt::Display) -> HttpError {
-    err(500, "internal_error", format!("Lỗi nội bộ: {e}"))
+    err(500, "internal_error", format!("Internal error: {e}"))
 }
 
 impl From<rusqlite::Error> for HttpError {

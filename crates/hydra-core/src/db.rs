@@ -120,11 +120,11 @@ impl Filter {
             "success" => " AND status BETWEEN 200 AND 299",
             "error" => " AND status>=400",
             "active" => " AND status=0",
-            _ => return Err(err(400, "invalid_filter", "Bộ lọc trạng thái không hợp lệ.")),
+            _ => return Err(err(400, "invalid_filter", "Invalid status filter.")),
         };
         if let Some(q) = self.search.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
             if q.len() > 200 {
-                return Err(err(400, "invalid_filter", "Nội dung tìm quá dài."));
+                return Err(err(400, "invalid_filter", "Search text is too long."));
             }
             let like = format!("%{}%", q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
             let columns = [
@@ -261,7 +261,7 @@ impl Db {
             s.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
         };
         for id in ids {
-            let message = "Server dừng khi yêu cầu này đang chạy.";
+            let message = "The server stopped while this request was running.";
             self.finish_request(
                 &id,
                 vec![
@@ -347,6 +347,21 @@ impl Db {
             "SELECT {keys}, {AGGREGATE} FROM stats_hourly WHERE hour>=? AND hour<?{extra} GROUP BY {keys} ORDER BY requests DESC"
         );
         self.rows(&sql, hours(from, to))
+    }
+    /// Totals per hour (epoch hour) for charts, oldest first.
+    pub fn hourly(&self, from: i64, to: i64) -> Result<Vec<Value>> {
+        let sql = "SELECT hour, COALESCE(SUM(requests),0) AS requests, COALESCE(SUM(reported_credits),0) AS reported_credits \
+                   FROM stats_hourly WHERE hour>=? AND hour<? GROUP BY hour ORDER BY hour ASC";
+        self.rows(sql, hours(from, to))
+    }
+    /// Totals per day of the viewer's calendar (days since 1970), oldest first. `tz`: minutes east of UTC.
+    pub fn daily(&self, from: i64, to: i64, tz: i64) -> Result<Vec<Value>> {
+        let sql = "SELECT (hour*60+?)/1440 AS day, COALESCE(SUM(requests),0) AS requests, \
+                   COALESCE(SUM(reported_credits),0) AS reported_credits \
+                   FROM stats_hourly WHERE hour>=? AND hour<? GROUP BY day ORDER BY day ASC";
+        let mut values = vec![Sql::from(tz)];
+        values.extend(hours(from, to));
+        self.rows(sql, values)
     }
     pub fn first_prompt(&self, from: i64, to: i64) -> Result<Option<i64>> {
         let sql = "SELECT MIN(first) FROM prompt_hours WHERE first>=? AND first<?";
@@ -487,6 +502,10 @@ mod tests {
         assert_eq!((&t["reported_credits"], &t["input_tokens"]), (&json!(0.5), &json!(20)));
         assert_eq!(db.grouped(0, 10 * HOUR, "model").unwrap()[0]["model"], "m");
         assert_eq!(db.first_prompt(0, 10 * HOUR).unwrap(), Some(5 * HOUR + 10));
+        // 05:00 UTC on the first day is already the next one twenty hours further east.
+        let day = |tz: i64| db.daily(0, 10 * HOUR, tz).unwrap();
+        assert_eq!((&day(420)[0]["day"], &day(420)[0]["requests"]), (&json!(0), &json!(2)));
+        assert_eq!(day(1200)[0]["day"], 1);
     }
 
     #[test]

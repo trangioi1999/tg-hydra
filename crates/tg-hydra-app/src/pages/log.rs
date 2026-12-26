@@ -1,8 +1,10 @@
 use crate::app::{Hydra, elapsed, time};
 use crate::format::{agent, compact, ms, num, number, route, text};
 use crate::theme::{medium, mono, palette, regular};
-use crate::widgets::{Icon, Look, cell, empty, icon_button, input, segments, status_color, title};
-use eframe::egui::{Color32, CornerRadius, CursorIcon, Rect, Role, ScrollArea, Sense, Ui, WidgetInfo, vec2};
+use crate::widgets::{
+    Icon, Look, cell, empty, icon_button, model_colors, route_colors, search_input, segments, status_color, title,
+};
+use eframe::egui::{Color32, CornerRadius, CursorIcon, Rect, Role, ScrollArea, Sense, Ui, WidgetInfo, pos2, vec2};
 use serde_json::Value;
 
 #[derive(Default)]
@@ -21,7 +23,7 @@ enum State {
     Failed,
 }
 pub const MODES: [(Option<&str>, &str); 4] = [
-    (None, "Tất cả"),
+    (None, "All"),
     (Some("local"), "Local"),
     (Some("proxy"), "Proxy"),
     (Some("gateway"), "Gateway"),
@@ -29,21 +31,31 @@ pub const MODES: [(Option<&str>, &str); 4] = [
 
 impl Hydra {
     pub fn page_log(&mut self, ui: &mut Ui) {
-        let l = &mut self.log;
         let mut toggle = false;
+        let mut split_bottom = self.log_split_bottom;
+        let paused = self.log.paused.is_some();
         title(
             ui,
-            "Log trực tiếp",
-            "Mỗi yêu cầu một dòng, hiện ngay khi Claude gửi. Bấm vào dòng để xem từng bước.",
+            "Live log",
+            "Requests appear as Claude sends them. Click one for details.",
             |ui| {
-                let (icon, label) = if l.paused.is_some() {
-                    (Icon::Play, "Chạy tiếp")
+                let (icon, label) = if paused {
+                    (Icon::Play, "Resume")
                 } else {
-                    (Icon::Pause, "Tạm dừng")
+                    (Icon::Pause, "Pause")
                 };
                 toggle = icon_button(ui, Some(icon), label, Look::Normal).clicked();
+                segments(
+                    ui,
+                    &mut split_bottom,
+                    &[(true, "Details below"), (false, "Details right")],
+                );
             },
         );
+        self.log_split_bottom = split_bottom;
+        let selected = self.selected_id().map(str::to_owned);
+        let focus_search = self.focus_search;
+        let l = &mut self.log;
         if toggle {
             l.paused = if l.paused.is_some() {
                 None
@@ -57,12 +69,12 @@ impl Hydra {
                 ui,
                 &mut l.state,
                 &[
-                    (State::All, "Mọi trạng thái"),
-                    (State::Running, "Đang chạy"),
-                    (State::Failed, "Lỗi"),
+                    (State::All, "Any status"),
+                    (State::Running, "Running"),
+                    (State::Failed, "Failed"),
                 ],
             );
-            input(ui, &mut l.search, "Lọc theo model, tên đường đi, lỗi", 240.0, false);
+            search_input(ui, &mut l.search, "Search model, mode or error", 280.0, focus_search);
         });
         ui.add_space(8.0);
         let wanted = l.search.trim().to_lowercase();
@@ -85,7 +97,29 @@ impl Hydra {
             Some(rows) => rows.iter().filter(keep).collect(),
             None => self.rows.iter().filter(keep).collect(),
         };
-        if let Some(id) = table(ui, "log", &rows, true) {
+
+        // Keyboard Up/Down navigation across visible rows
+        let mut arrow_open = None;
+        if !ui.ctx().egui_wants_keyboard_input()
+            && self.ask.is_none()
+            && let Some(cur) = selected.as_deref()
+            && let Some(idx) = rows.iter().position(|r| text(r, "id") == cur)
+        {
+            let (up, down) = ui.input(|i| {
+                (
+                    i.key_pressed(eframe::egui::Key::ArrowUp),
+                    i.key_pressed(eframe::egui::Key::ArrowDown),
+                )
+            });
+            if up && idx > 0 {
+                arrow_open = Some(text(rows[idx - 1], "id").to_owned());
+            } else if down && idx + 1 < rows.len() {
+                arrow_open = Some(text(rows[idx + 1], "id").to_owned());
+            }
+        }
+
+        let clicked = table(ui, "log", &rows, true, selected.as_deref());
+        if let Some(id) = clicked.or(arrow_open) {
             self.open(&id);
         }
     }
@@ -100,80 +134,86 @@ struct Column {
 }
 const COLUMNS: [Column; 9] = [
     Column {
-        name: "Lúc",
-        width: 72.0,
+        name: "Time",
+        width: 68.0,
         right: false,
         from: 0.0,
     },
     Column {
-        name: "Đường đi",
-        width: 150.0,
+        name: "Mode",
+        width: 136.0,
         right: false,
         from: 0.0,
     },
     Column {
         name: "Model",
-        width: 150.0,
+        width: 136.0,
         right: false,
         from: 0.0,
     },
     Column {
-        name: "Nguồn",
-        width: 92.0,
+        name: "Source",
+        width: 88.0,
         right: false,
-        from: 960.0,
+        from: 940.0,
     },
     Column {
-        name: "Trạng thái",
-        width: 96.0,
+        name: "Status",
+        width: 92.0,
         right: false,
         from: 0.0,
     },
     Column {
-        name: "Phản hồi đầu",
-        width: 92.0,
+        name: "First token",
+        width: 86.0,
         right: true,
         from: 860.0,
     },
     Column {
-        name: "Tổng",
-        width: 74.0,
+        name: "Tokens",
+        width: 108.0,
+        right: true,
+        from: 560.0,
+    },
+    Column {
+        name: "Credits",
+        width: 60.0,
+        right: true,
+        from: 620.0,
+    },
+    Column {
+        name: "Total",
+        width: 68.0,
         right: true,
         from: 0.0,
     },
-    Column {
-        name: "Token",
-        width: 112.0,
-        right: true,
-        from: 640.0,
-    },
-    Column {
-        name: "Credit",
-        width: 62.0,
-        right: true,
-        from: 700.0,
-    },
 ];
 
+fn short_model(name: &str, col_width: f32) -> &str {
+    if col_width < 145.0 {
+        name.strip_prefix("claude-").unwrap_or(name)
+    } else {
+        name
+    }
+}
+
 /// Request rows; returns the id of the one clicked. Only the visible ones are laid out.
-pub fn table(ui: &mut Ui, id: &str, rows: &[&Value], fill: bool) -> Option<String> {
+pub fn table(ui: &mut Ui, id: &str, rows: &[&Value], fill: bool, selected: Option<&str>) -> Option<String> {
     let p = palette(ui);
-    // Beside a scrolling list there is its bar.
     let width = ui.available_width() - if fill { 12.0 } else { 0.0 };
     let columns: Vec<&Column> = COLUMNS.iter().filter(|c| width >= c.from).collect();
-    let gap = 12.0;
-    let fixed: f32 = columns.iter().map(|c| c.width + gap).sum::<f32>() + 8.0;
-    // Room left over goes to the names, or they give some up.
-    let extra = ((width - fixed) / 2.0).max(-60.0);
+    let gap = 10.0;
+    let fixed: f32 = columns.iter().map(|c| c.width + gap).sum::<f32>() + 10.0;
+    let extra = ((width - fixed) / 2.0).max(-45.0);
     let size = |c: &Column| {
-        if ["Đường đi", "Model"].contains(&c.name) {
-            c.width + extra
+        if ["Mode", "Model"].contains(&c.name) {
+            (c.width + extra).max(80.0)
         } else {
             c.width
         }
     };
     let (head, _) = ui.allocate_exact_size(vec2(width, 26.0), Sense::hover());
-    let mut x = head.left() + 8.0;
+    let mut x = head.left() + 10.0;
     for c in &columns {
         cell(
             ui.painter(),
@@ -189,38 +229,51 @@ pub fn table(ui: &mut Ui, id: &str, rows: &[&Value], fill: bool) -> Option<Strin
     }
     ui.painter().hline(head.x_range(), head.bottom(), (1.0, p.line));
     if rows.is_empty() {
-        empty(
-            ui,
-            "Chưa có yêu cầu nào. Gõ claude trong terminal, yêu cầu sẽ hiện ở đây.",
-        );
+        empty(ui, "No requests yet. Run claude in a terminal to see them here.");
         return None;
     }
     let mut clicked = None;
     let mut draw = |ui: &mut Ui, r: &Value| {
         ui.spacing_mut().item_spacing.y = 0.0;
-        let (rect, response) = ui.allocate_exact_size(vec2(width, 32.0), Sense::click());
+        let (rect, response) = ui.allocate_exact_size(vec2(width, 33.0), Sense::click());
         response.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{} {}", time(r), text(r, "model"))));
-        if response.hovered() || response.has_focus() {
+        let is_selected = selected.is_some_and(|s| s == text(r, "id"));
+        if is_selected {
+            ui.painter().rect_filled(rect, CornerRadius::same(7), p.accent_soft);
+            let bar = Rect::from_min_max(
+                pos2(rect.left(), rect.top() + 4.0),
+                pos2(rect.left() + 3.0, rect.bottom() - 4.0),
+            );
+            ui.painter().rect_filled(bar, CornerRadius::same(2), p.accent);
+        } else if response.hovered() || response.has_focus() {
             ui.painter()
-                .rect_filled(rect, CornerRadius::same(7), p.fill_strong.gamma_multiply(0.6));
+                .rect_filled(rect, CornerRadius::same(7), p.fill_strong.gamma_multiply(0.55));
         }
         if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
             clicked = Some(text(r, "id").to_owned());
         }
         let state = r["status"].as_i64().unwrap_or(0);
-        let mut x = rect.left() + 8.0;
+        let mut x = rect.left() + 10.0;
         for c in &columns {
+            let col_w = size(c);
             let (value, font, color): (String, _, Color32) = match c.name {
-                "Lúc" => (time(r), mono(12.0), p.muted),
-                "Đường đi" => (route(r), regular(13.0), p.ink),
-                "Model" => (text(r, "model").to_owned(), regular(13.0), p.ink),
-                "Nguồn" => (agent(text(r, "agent")).to_owned(), regular(12.5), p.muted),
-                "Trạng thái" => {
+                "Time" => (time(r), mono(12.0), p.muted),
+                "Mode" => {
+                    let (_, rc) = route_colors(p, text(r, "mode"));
+                    (route(r), medium(12.5), rc)
+                }
+                "Model" => {
+                    let full = text(r, "model");
+                    let (_, mc) = model_colors(p, full);
+                    (short_model(full, col_w).to_owned(), mono(12.0), mc)
+                }
+                "Source" => (agent(text(r, "agent")).to_owned(), regular(12.0), p.muted),
+                "Status" => {
                     let word = match state {
-                        0 => "Đang chạy".to_owned(),
-                        499 => "Đã ngắt".into(),
-                        s if s >= 400 => format!("Lỗi {s}"),
-                        _ => "Xong".into(),
+                        0 => "Running".to_owned(),
+                        499 => "Canceled".into(),
+                        s if s >= 400 => format!("Error {s}"),
+                        _ => "Success".into(),
                     };
                     let color = if state == 499 { p.warn } else { status_color(p, state) };
                     let dot =
@@ -230,33 +283,41 @@ pub fn table(ui: &mut Ui, id: &str, rows: &[&Value], fill: bool) -> Option<Strin
                         ui.painter(),
                         x + 14.0,
                         rect.center().y,
-                        size(c) - 14.0,
+                        col_w - 14.0,
                         &word,
                         medium(12.5),
                         color,
                         false,
                     );
-                    x += size(c) + gap;
+                    x += col_w + gap;
                     continue;
                 }
-                "Phản hồi đầu" => (r["ttfb"].as_f64().map_or("—".into(), ms), mono(12.0), p.muted),
-                "Tổng" => (ms(elapsed(r)), mono(12.0), if state == 0 { p.accent } else { p.ink }),
-                "Token" => {
+                "First token" => (r["ttfb"].as_f64().map_or("—".into(), ms), mono(12.0), p.muted),
+                "Tokens" => {
                     let tokens = format!(
                         "{}→{}",
                         compact(num(r, "input_tokens")),
                         compact(num(r, "output_tokens"))
                     );
-                    (if state == 0 { "—".into() } else { tokens }, mono(12.0), p.muted)
+                    (
+                        if state == 0 {
+                            format!("{}→…", compact(num(r, "input_tokens")))
+                        } else {
+                            tokens
+                        },
+                        mono(12.0),
+                        if state == 0 { p.muted } else { p.ink },
+                    )
                 }
-                _ => (
-                    r["reported_credits"].as_f64().map_or("—".into(), |c| number(c, 2)),
-                    mono(12.0),
-                    p.muted,
-                ),
+                "Credits" => match r["reported_credits"].as_f64() {
+                    Some(c) if c == 0.0 && state > 0 && state < 400 => ("0,00".into(), mono(12.0), p.good),
+                    Some(c) => (number(c, 2), mono(12.0), p.gold),
+                    None => ("—".into(), mono(12.0), p.faint),
+                },
+                _ => (ms(elapsed(r)), mono(12.0), if state == 0 { p.accent } else { p.ink }),
             };
-            cell(ui.painter(), x, rect.center().y, size(c), &value, font, color, c.right);
-            x += size(c) + gap;
+            cell(ui.painter(), x, rect.center().y, col_w, &value, font, color, c.right);
+            x += col_w + gap;
         }
     };
     if fill {
@@ -264,7 +325,7 @@ pub fn table(ui: &mut Ui, id: &str, rows: &[&Value], fill: bool) -> Option<Strin
         ScrollArea::vertical()
             .id_salt(id)
             .auto_shrink(false)
-            .show_rows(ui, 32.0, rows.len(), |ui, range| {
+            .show_rows(ui, 33.0, rows.len(), |ui, range| {
                 for r in &rows[range] {
                     draw(ui, r);
                 }
