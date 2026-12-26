@@ -667,7 +667,7 @@ async fn kiro(
         if p.stream {
             let mut text = delta.text.map(|t| f.text(&t)).unwrap_or_default();
             if let Some(t) = &delta.tool {
-                text += &f.tool(t);
+                text += &f.tool_part(t);
             }
             rec.note(&text);
             out.write(text).await;

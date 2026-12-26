@@ -70,12 +70,23 @@ async fn fake_kiro(State(seen): State<Seen>, h: HeaderMap, body: String) -> Resp
         frames.push(call(json!({ "stop": true })));
     }
     frames.push(encode_frame("meteringEvent", &json!({ "usage": 0.25 })));
-    let slow = text.contains("slow");
+    if text.contains("cut the tool") {
+        frames.truncate(2);
+        for input in ["{\"path\":", "\"a.rs"] {
+            let v = json!({ "name": "Read", "toolUseId": "t1", "input": input });
+            frames.push(encode_frame("toolUseEvent", &v));
+        }
+    }
+    let pause = text.contains("write slowly");
+    let slow = text.contains("slow") && !pause;
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(1);
     tokio::spawn(async move {
         for f in frames {
             if tx.send(Ok(f.into())).await.is_err() {
                 return;
+            }
+            if pause {
+                tokio::time::sleep(Duration::from_millis(300)).await;
             }
             if slow {
                 tokio::select! { () = tokio::time::sleep(Duration::from_secs(20)) => {}, () = tx.closed() => { seen.add("kiro: hung up"); return } }
@@ -322,7 +333,13 @@ async fn ensure_starts_one_server_and_a_tool_call_comes_through() {
         text.contains(r#""name":"Read""#) && text.contains(r#""stop_reason":"tool_use""#),
         "{text}"
     );
-    assert!(text.contains(r#"{\"path\":\"a.rs\"}"#), "{text}");
+    // The arguments come in pieces, which the client joins.
+    let arguments: String = text
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l.strip_prefix("data: ")?).ok())
+        .filter_map(|v| v["delta"]["partial_json"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(arguments, r#"{"path":"a.rs"}"#, "{text}");
     let row = &h.history().await[0];
     assert_eq!(
         (&row["status"], &row["mode"], &row["reported_credits"]),
@@ -342,6 +359,36 @@ async fn ensure_starts_one_server_and_a_tool_call_comes_through() {
     assert!(h.ok(&["logs"]).contains("claude-sonnet-5.5"));
     h.ok(&["stop"]);
     assert!(h.ok(&["status"]).contains("off, starts"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_call_arrives_while_it_is_written_and_a_cut_one_is_never_complete() {
+    let h = Hydra::new().await;
+    h.ok(&["ensure"]);
+    h.set_key().await;
+    let mut r = h.message("use a tool, write slowly").send().await.unwrap();
+    let (mut text, mut named, mut stopped) = (String::new(), None, None);
+    while let Some(chunk) = r.chunk().await.unwrap() {
+        text += std::str::from_utf8(&chunk).unwrap();
+        if text.contains(r#""name":"Read""#) {
+            named.get_or_insert_with(Instant::now);
+        }
+        if text.contains(r#""stop_reason":"tool_use""#) {
+            stopped.get_or_insert_with(Instant::now);
+        }
+    }
+    let ahead = stopped.unwrap() - named.unwrap();
+    assert!(ahead > Duration::from_millis(600), "{ahead:?} {text}");
+
+    let (_, text) = h.ask("cut the tool").await;
+    assert!(
+        text.contains(r#""name":"Read""#) && text.contains("event: error"),
+        "{text}"
+    );
+    // One block, the text before the tool, was closed. The tool's was not.
+    assert_eq!(text.matches("event: content_block_stop").count(), 1, "{text}");
+    assert!(!text.contains("message_stop"), "{text}");
+    assert_eq!(h.history().await[0]["error_code"], "incomplete_stream");
 }
 
 #[tokio::test(flavor = "multi_thread")]
