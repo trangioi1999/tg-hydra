@@ -24,6 +24,46 @@ struct State {
     /// Our values, to recognise them after other programs edited the file.
     env: Map<String, Value>,
     command: String,
+    /// Permissions the file had before it held our key.
+    #[serde(default)]
+    mode: Option<u32>,
+}
+
+/// Permission bits of a file; None where there are none to speak of.
+fn mode(path: &Path) -> Option<u32> {
+    #[cfg(unix)]
+    return std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(path).ok()?.permissions()).into();
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
+    #[cfg(unix)]
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode & 0o7777))?;
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+    Ok(())
+}
+/// Whether other users of this computer may open the file.
+fn is_open(mode: Option<u32>) -> bool {
+    mode.is_some_and(|m| m & 0o077 != 0)
+}
+
+/// Keeps the file with our key private: versions up to 1.0.0 left it as open as it was, and
+/// other programs may write it anew. Runs with every `ensure`.
+pub fn protect(dir: &Path, config: &Config) -> io::Result<()> {
+    let Some(mut s) = state(dir)? else { return Ok(()) };
+    let now = mode(&s.path);
+    if !is_open(now) || !read(&s.path)?.is_some_and(|t| t.contains(&config.key)) {
+        return Ok(());
+    }
+    if s.mode.is_none() {
+        s.mode = now;
+        write_private(&dir.join(STATE), serde_json::to_string_pretty(&s)?.as_bytes())?;
+    }
+    set_mode(&s.path, 0o600)
 }
 
 /// `$CLAUDE_CONFIG_DIR/settings.json`, else `~/.claude/settings.json`.
@@ -185,8 +225,10 @@ pub fn connect(path: &Path, dir: &Path, config: &Config, models: &[String], comm
     let current = read(path)?;
     let mut map = parse(path, current.as_deref())?;
     let mut original = current.clone();
+    let mut before = mode(path);
     if let Some(old) = state(dir)?.filter(|s| s.path == path) {
         remove(&mut map, &old)?;
+        before = old.mode.or(before);
         // Our own work is not the original.
         original = if current.as_deref().map(sha256_hex).as_ref() == Some(&old.written) {
             old.original
@@ -231,8 +273,10 @@ pub fn connect(path: &Path, dir: &Path, config: &Config, models: &[String], comm
         written: sha256_hex(&text),
         env: ours,
         command: command.into(),
+        mode: before,
     };
     if current.as_deref() == Some(&text) {
+        protect(dir, config)?;
         return Ok(false);
     }
     if let Some(original) = &state.original {
@@ -240,7 +284,9 @@ pub fn connect(path: &Path, dir: &Path, config: &Config, models: &[String], comm
     }
     // The state goes first: it is what undoes the change.
     write_private(&dir.join(STATE), serde_json::to_string_pretty(&state)?.as_bytes())?;
-    replace(path, &text)?;
+    // It holds the key now, so only its owner may read it, whatever it was before.
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    write_private(&target, text.as_bytes())?;
     Ok(true)
 }
 pub(crate) fn pretty(map: &Map<String, Value>) -> String {
@@ -263,6 +309,10 @@ pub fn disconnect(dir: &Path) -> io::Result<bool> {
             let mut map = parse(&s.path, Some(current))?;
             remove(&mut map, &s)?;
             replace(&s.path, &pretty(&map))?;
+        }
+        // The key is out of it.
+        if let Some(mode) = s.mode.filter(|_| s.path.exists()) {
+            set_mode(&s.path, mode)?;
         }
     }
     let _ = std::fs::remove_file(s.path.with_file_name(BACKUP));
@@ -392,8 +442,9 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn links_and_permissions_are_kept() {
+    fn links_are_kept_and_the_file_is_private_while_it_holds_the_key() {
         use std::os::unix::fs::PermissionsExt;
+        let bits = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         let c = case(None);
         let real = c.dir.join("dotfile.json");
         std::fs::write(&real, "{}").unwrap();
@@ -401,9 +452,39 @@ mod tests {
         std::os::unix::fs::symlink(&real, &c.path).unwrap();
         c.connect();
         assert!(c.path.is_symlink());
-        assert_eq!(std::fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o640);
+        assert_eq!(bits(&real), 0o600);
+        c.connect();
+        assert_eq!(bits(&real), 0o600);
         disconnect(&c.dir).unwrap();
         assert_eq!(std::fs::read_to_string(&real).unwrap(), "{}");
+        assert_eq!(bits(&real), 0o640, "as it was before");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_an_older_version_left_open_is_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        let bits = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let open = |p: &Path| std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let c = case(Some("{}"));
+        c.connect();
+        // As 1.0.0 left it: open, and no word of it in the state.
+        open(&c.path);
+        let file = c.dir.join(STATE);
+        let mut s: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        s.as_object_mut().unwrap().shift_remove("mode");
+        std::fs::write(&file, s.to_string()).unwrap();
+        protect(&c.dir, &config()).unwrap();
+        assert_eq!(bits(&c.path), 0o600);
+        // Opened again by another program: closed by connecting too.
+        open(&c.path);
+        assert!(!c.connect());
+        assert_eq!(bits(&c.path), 0o600);
+        disconnect(&c.dir).unwrap();
+        assert_eq!((c.text().as_str(), bits(&c.path)), ("{}", 0o644));
+        // Without our key the file is not ours to close.
+        protect(&c.dir, &config()).unwrap();
+        assert_eq!(bits(&c.path), 0o644);
     }
 
     #[cfg(unix)]

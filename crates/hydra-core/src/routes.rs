@@ -175,7 +175,7 @@ impl Connections {
             e.id = new_id();
         }
         // A saved password never follows an address change to another machine.
-        let moved = previous.as_ref().is_some_and(|p| host_of(&p.url) != host_of(&e.url));
+        let moved = previous.as_ref().is_some_and(|p| !same_origin(&p.url, &e.url));
         e.has_password = store(
             &proxy_secret(&e.id),
             password.as_deref(),
@@ -215,6 +215,9 @@ impl Connections {
                 "The gateway URL can't contain a login or parameters. Enter the token separately.",
             ));
         }
+        if url.fragment().is_some() || e.url.contains('\\') {
+            return Err(bad("The gateway URL can't contain # or \\."));
+        }
         if is_loopback(url.host_str().unwrap_or_default()) && url.port_or_known_default() == Some(own_port) {
             return Err(bad("This is tg-hydra's own address. Choose another gateway."));
         }
@@ -229,7 +232,7 @@ impl Connections {
         if previous.is_none() {
             e.id = new_id();
         }
-        let moved = previous.as_ref().is_some_and(|p| host_of(&p.url) != host_of(&e.url));
+        let moved = previous.as_ref().is_some_and(|p| !same_origin(&p.url, &e.url));
         e.has_token = store(
             &gateway_secret(&e.id),
             token.as_deref(),
@@ -295,7 +298,18 @@ pub fn is_loopback(host: &str) -> bool {
     host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-/// "proxy.corp.local:3128" from "http://user@proxy.corp.local:3128/x".
+/// Whether both addresses lead to the same port of the same machine in the same way, as the
+/// HTTP client reads them. A secret for one must not go to the other when they do not.
+fn same_origin(a: &str, b: &str) -> bool {
+    let origin = |url: &str| {
+        let u = reqwest::Url::parse(url).ok()?;
+        let host = u.host_str()?.to_ascii_lowercase();
+        Some((u.scheme().to_owned(), host, u.port_or_known_default()))
+    };
+    origin(a).is_some_and(|a| origin(b) == Some(a))
+}
+
+/// For display only: "proxy.corp.local:3128" from "http://user@proxy.corp.local:3128/x".
 pub fn host_of(url: &str) -> String {
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
     let rest = rest.split(['/', '?']).next().unwrap_or(rest);
@@ -312,7 +326,11 @@ fn check_proxy_url(url: &str) -> Result<()> {
     };
     let (scheme, rest) = url.split_once("://").ok_or_else(bad)?;
     let known = ["http", "https", "socks5", "socks5h"].contains(&scheme);
-    if !known || rest.is_empty() || rest.contains(char::is_whitespace) || reqwest::Url::parse(url).is_err() {
+    if !known
+        || rest.is_empty()
+        || rest.contains(|c: char| c.is_whitespace() || c == '#' || c == '\\')
+        || reqwest::Url::parse(url).is_err()
+    {
         return Err(bad());
     }
     Ok(())
@@ -708,6 +726,8 @@ mod tests {
             "https://u:p@x",
             "http://127.0.0.1:8787",
             "http://localhost:8787/v1",
+            "https://evil.example#@gw.example",
+            r"https://evil.example\@gw.example",
         ] {
             assert!(c.save_gateway(gateway(bad), None, 8787, &s).is_err(), "{bad}");
         }
@@ -719,6 +739,38 @@ mod tests {
         c.gateway = c.gateways[0].id.clone();
         let id = c.gateway.clone();
         assert_eq!(c.delete_gateway(&id, &s).unwrap_err().code, "in_use");
+    }
+
+    #[test]
+    fn a_saved_token_stays_with_its_address() {
+        let same = [
+            ("https://gw.example", "https://GW.example:443/api"),
+            ("socks5://P.vn:1080", "socks5://p.vn:1080"),
+        ];
+        let other = [
+            ("https://gw.example", "http://gw.example"),
+            ("https://gw.example", "https://gw.example:8443"),
+            ("https://gw.example", "https://evil.example#@gw.example"),
+            ("https://gw.example", r"https://evil.example\@gw.example"),
+            ("nonsense", "nonsense"),
+        ];
+        assert!(same.iter().all(|(a, b)| same_origin(a, b)));
+        assert!(!other.iter().any(|(a, b)| same_origin(a, b)));
+
+        let dir = tempfile::tempdir().unwrap();
+        let s = FileStore::new(dir.path());
+        let mut c = Connections::default();
+        let id = c
+            .save_gateway(gateway("https://gw.example"), Some("tok".into()), 8787, &s)
+            .unwrap();
+        let mut e = c.gateways[0].clone();
+        e.url = "https://gw.example/api".into();
+        c.save_gateway(e.clone(), None, 8787, &s).unwrap();
+        assert!(c.gateways[0].has_token);
+        e.url = "http://gw.example/api".into();
+        c.save_gateway(e, None, 8787, &s).unwrap();
+        assert!(!c.gateways[0].has_token, "not sent without encryption");
+        assert_eq!(s.get(&gateway_secret(&id)).unwrap(), None);
     }
 
     #[test]

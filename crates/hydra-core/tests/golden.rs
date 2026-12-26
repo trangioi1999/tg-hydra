@@ -150,7 +150,10 @@ fn answers_are_streamed_the_same() {
             };
             let d = r.accept(&event).unwrap();
             sse += &d.text.map(|t| f.text(&t)).unwrap_or_default();
-            sse += &d.tool.map(|t| f.tool(&t)).unwrap_or_default();
+            // The recorded answers carry a tool call whole, as answers from the cache still do.
+            if d.tool.is_some_and(|t| t.done) {
+                sse += &f.tool(r.tools.last().unwrap());
+            }
         }
         sse += &r.flush().map(|t| f.text(&t)).unwrap_or_default();
         r.validate_end().unwrap();

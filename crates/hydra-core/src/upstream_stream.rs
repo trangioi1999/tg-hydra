@@ -119,7 +119,18 @@ pub enum StopReason {
 #[derive(Debug, Default, PartialEq)]
 pub struct Delta {
     pub text: Option<String>,
-    pub tool: Option<ToolCall>,
+    pub tool: Option<ToolPart>,
+}
+/// A piece of a tool call, passed on as it arrives: a long script takes Kiro a while to
+/// write, and a client that hears nothing meanwhile looks frozen.
+#[derive(Debug, Default, PartialEq)]
+pub struct ToolPart {
+    /// Id and name, with the first piece.
+    pub start: Option<(String, String)>,
+    pub arguments: String,
+    /// The call is complete and its arguments are valid. Never set otherwise: this is what
+    /// lets the client run it.
+    pub done: bool,
 }
 
 /// Token counts and credits of one answer, whatever produced it.
@@ -190,10 +201,8 @@ impl Completion {
             }
             if let Some(tool) = self.push_tool(d)? {
                 // Text held back for stop sequences goes out before the tool call.
-                return Ok(Delta {
-                    text: self.release(self.text.len()),
-                    tool: Some(tool),
-                });
+                let text = tool.start.is_some().then(|| self.release(self.text.len())).flatten();
+                return Ok(Delta { text, tool: Some(tool) });
             }
         }
         if kind == "meteringEvent"
@@ -257,7 +266,8 @@ impl Completion {
         }
     }
 
-    fn push_tool(&mut self, d: &Value) -> Result<Option<ToolCall>> {
+    fn push_tool(&mut self, d: &Value) -> Result<Option<ToolPart>> {
+        let mut part = ToolPart::default();
         let id = get_str(d, "toolUseId").filter(|i| !i.is_empty());
         if let Some(name) = get_str(d, "name") {
             match &self.active {
@@ -266,9 +276,12 @@ impl Completion {
                 }
                 Some(_) => {}
                 None => {
+                    let id = id.map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_owned);
+                    let name = self.tool_names.get(name).map_or(name, String::as_str).to_owned();
+                    part.start = Some((id.clone(), name.clone()));
                     self.active = Some(ToolCall {
-                        id: id.map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_owned),
-                        name: name.into(),
+                        id,
+                        name,
                         arguments: String::new(),
                     });
                 }
@@ -276,19 +289,21 @@ impl Completion {
         }
         if let (Some(active), Some(input)) = (&mut self.active, get(d, "input")) {
             match input {
-                Value::String(s) => active.arguments += s,
+                Value::String(s) => part.arguments += s,
                 Value::Object(o) if o.is_empty() => {}
-                other => active.arguments += &to_json(other),
+                other => part.arguments += &to_json(other),
             }
+            active.arguments += &part.arguments;
         }
         if d.get("stop") != Some(&json!(true)) {
-            return Ok(None);
+            return Ok((part != ToolPart::default()).then_some(part));
         }
         let Some(mut tool) = self.active.take() else {
             return Ok(None);
         };
         if tool.arguments.is_empty() {
             tool.arguments = "{}".into();
+            part.arguments = "{}".into();
         }
         let wrong = |m| err(502, "invalid_tool_arguments", m);
         let parsed: Value =
@@ -296,11 +311,9 @@ impl Completion {
         if !parsed.is_object() {
             return Err(wrong("Tool arguments must be an object."));
         }
-        if let Some(name) = self.tool_names.get(&tool.name) {
-            tool.name = name.clone();
-        }
-        self.tools.push(tool.clone());
-        Ok(Some(tool))
+        self.tools.push(tool);
+        part.done = true;
+        Ok(Some(part))
     }
 
     fn release(&mut self, upto: usize) -> Option<String> {
@@ -429,5 +442,40 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(c.validate_end().unwrap_err().code, "incomplete_stream");
+    }
+
+    #[test]
+    fn a_tool_call_is_passed_on_in_pieces_and_done_only_when_valid() {
+        let tool = |more: Value| {
+            let mut d = json!({ "name": "my_tool", "toolUseId": "1" });
+            d.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            event("toolUseEvent", d)
+        };
+        let mut c = Completion::new(0);
+        c.tool_names.insert("my_tool".into(), "my.tool".into());
+        c.stop_sequences = vec!["</b>".into()];
+        assert_eq!(c.accept(&text("a </")).unwrap().text.as_deref(), Some("a"));
+        let d = c.accept(&tool(json!({ "input": "{\"a\":" }))).unwrap();
+        assert_eq!(d.text.as_deref(), Some(" </"), "held text goes first");
+        let first = d.tool.unwrap();
+        assert_eq!(first.start, Some(("1".into(), "my.tool".into())));
+        assert_eq!((first.arguments.as_str(), first.done), ("{\"a\":", false));
+        let last = c
+            .accept(&tool(json!({ "input": "1}", "stop": true })))
+            .unwrap()
+            .tool
+            .unwrap();
+        assert_eq!((last.start, last.arguments.as_str(), last.done), (None, "1}", true));
+        assert_eq!(
+            (c.tools[0].name.as_str(), c.tools[0].arguments.as_str()),
+            ("my.tool", "{\"a\":1}")
+        );
+        // No arguments at all are an empty object.
+        let d = c.accept(&tool(json!({ "stop": true }))).unwrap().tool.unwrap();
+        assert_eq!((d.arguments.as_str(), d.done), ("{}", true));
+        // Broken arguments never count as done.
+        c.accept(&tool(json!({ "input": "{\"a\":" }))).unwrap();
+        let e = c.accept(&tool(json!({ "stop": true }))).unwrap_err();
+        assert_eq!((e.code.as_str(), c.tools.len()), ("invalid_tool_arguments", 2));
     }
 }

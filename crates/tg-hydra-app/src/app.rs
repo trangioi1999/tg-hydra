@@ -713,7 +713,7 @@ impl Hydra {
             }
         }
         let finished = answer.as_ref().is_some_and(|v| v["request"]["status"] != 0);
-        let every = Duration::from_millis(400);
+        let every = Duration::from_millis(100);
         if !finished && !d.load.loading() {
             if d.fetched.is_none_or(|t| t.elapsed() >= every) {
                 d.path = format!("/api/requests/{}?since={}", d.id, d.since);

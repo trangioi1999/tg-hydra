@@ -68,7 +68,7 @@ cargo build --release
 
 | Lệnh | Việc |
 | --- | --- |
-| `tg-hydra setup` | Nối Claude Code, `--port` để đổi cổng (mặc định 8787) |
+| `tg-hydra setup` | Nối Claude Code, `--port` để đổi cổng (mặc định 8787), `--new-key` để thay khoá của máy |
 | `tg-hydra key set` | Nhập API key, không hiện ra màn hình |
 | `tg-hydra key test` | Xem gói và credit. Thêm `--chat` để hỏi thử một câu (tốn ít credit) |
 | `tg-hydra account` | Xem các tài khoản Kiro |
@@ -85,6 +85,8 @@ cargo build --release
 ## Dữ liệu và bảo mật
 
 - Server chỉ nghe ở `127.0.0.1`, đòi khoá riêng của máy và từ chối mọi yêu cầu đến từ trang web.
+- Khi đang nối Claude Code, `settings.json` của nó chứa khoá này nên chỉ bạn đọc được (quyền `600`). Gỡ ra thì quyền cũ trở lại. Trên máy nhiều người dùng, nếu từng chạy bản 1.0.0 thì nên thay khoá: `tg-hydra setup --new-key`, rồi mở lại các phiên Claude.
+- Server phải chứng minh nó biết khoá trước khi tg-hydra tin. Nếu chương trình khác chiếm cổng, prompt bị chặn lại thay vì gửi tới đó.
 - API key, token gateway và mật khẩu proxy nằm trong Keychain (macOS), Credential Manager (Windows) hoặc Secret Service (Linux). Không ghi vào log.
 - Lịch sử nằm trong `~/.tg-hydra`. Nội dung prompt **không** được lưu, trừ khi bạn bật trong Settings.
 - Đăng nhập của Kiro IDE và Kiro CLI chỉ được đọc, không ghi. Khi token hết hạn, tg-hydra tự làm mới bản của mình, việc này có thể khiến chương trình đó phải đăng nhập lại. Đừng dùng chung một đăng nhập Kiro IDE cho cả tg-hydra và tg-gateway trên Cloudflare.
