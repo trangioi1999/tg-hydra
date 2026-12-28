@@ -277,6 +277,7 @@ async fn overview(State(app): Shared, Query(q): Params) -> Result<Response> {
         "month": db.totals(month.from, month.to)?,
         "byProvider": db.grouped(r.from, r.to, "provider")?,
         "models": db.grouped(r.from, r.to, "model")?,
+        "accounts": db.accounts(r.from, r.to)?,
         "hourly": db.hourly(r.from, r.to)?,
         // The last 53 weeks, whatever the period.
         "days": db.daily(today.to - 53 * 7 * 86_400_000, today.to, tz)?,

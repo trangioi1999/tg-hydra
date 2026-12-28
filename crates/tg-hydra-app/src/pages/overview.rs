@@ -33,6 +33,8 @@ pub struct Overview {
     desktop: Load,
     hide_onboarding: bool,
     chart_credits: bool,
+    /// The last card shows accounts instead of models.
+    by_account: bool,
     diag_busy: HashSet<&'static str>,
     diag_kiro: Option<(bool, String)>,
     diag_route: Option<(bool, String)>,
@@ -50,6 +52,7 @@ impl Default for Overview {
             desktop: Load::default(),
             hide_onboarding: false,
             chart_credits: false,
+            by_account: false,
             diag_busy: HashSet::new(),
             diag_kiro: None,
             diag_route: None,
@@ -250,6 +253,7 @@ impl Hydra {
                     };
                     let is_running = self.running() > 0;
                     let mut chart_credits = self.overview.chart_credits;
+                    let mut by_account = self.overview.by_account;
 
                     let mut draw_left = |ui: &mut Ui| {
                         if let Some(c) = &connections {
@@ -370,7 +374,8 @@ impl Hydra {
                         // Last, because its length changes with the period.
                         if let Some(d) = &data {
                             ui.add_space(12.0);
-                            models(ui, d, left_over(ui) - 34.0);
+                            // Nothing is left in a small window, where the page scrolls.
+                            used_by(ui, d, &mut by_account, (left_over(ui) - 34.0).max(0.0));
                         }
                     };
 
@@ -392,6 +397,7 @@ impl Hydra {
                         draw_right(ui);
                     }
                     self.overview.chart_credits = chart_credits;
+                    self.overview.by_account = by_account;
                 });
             });
         });
@@ -642,57 +648,134 @@ fn credits(ui: &mut Ui, usage: Option<&Value>, error: Option<&str>, came: i64, d
     open_accounts
 }
 
-fn models(ui: &mut Ui, d: &Value, height: f32) {
-    let p = palette(ui);
+/// What the period went to: models or Kiro accounts.
+fn used_by(ui: &mut Ui, d: &Value, by_account: &mut bool, height: f32) {
     card(ui, |ui| {
         ui.set_min_height(height);
-        heading(ui, "Models");
-        let list = d["models"].as_array().map(Vec::as_slice).unwrap_or_default();
+        ui.horizontal(|ui| {
+            heading(ui, "Usage");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                segments(ui, by_account, &[(false, "Models"), (true, "Accounts")]);
+            });
+        });
+        ui.add_space(6.0);
+        let Some(list) = d[if *by_account { "accounts" } else { "models" }].as_array() else {
+            // An older server is still running.
+            muted(ui, "Restart the server to see this.");
+            return;
+        };
         if list.is_empty() {
             muted(ui, "No data for this period.");
+        } else if *by_account {
+            accounts(ui, list);
+        } else {
+            models(ui, list, height - 46.0);
         }
-        let most = list.iter().map(|m| num(m, "requests")).fold(1.0, f64::max);
-        for m in list.iter().take(((height - 28.0) / 34.0).clamp(1.0, 8.0) as usize) {
-            let name = text(m, "model");
-            let (soft, bar_color) = model_colors(p, name);
-            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
-            let share = (num(m, "requests") / most) as f32;
-            let painter = ui.painter();
-            painter.circle_filled(egui::pos2(rect.left() + 4.0, rect.top() + 9.0), 3.2, bar_color);
+    });
+}
+
+/// Every account, however many: the page scrolls. The bar is its share of the credits.
+fn accounts(ui: &mut Ui, list: &[Value]) {
+    let p = palette(ui);
+    let total: f64 = list.iter().map(|a| num(a, "reported_credits")).sum();
+    for a in list {
+        let used = num(a, "reported_credits");
+        let share = if total > 0.0 { used / total } else { 0.0 };
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::hover());
+        let painter = ui.painter();
+        let line = |y: f32, left: &str, right: &str, room: f32, fonts: [egui::FontId; 2], ink| {
+            let y = rect.top() + y;
             cell(
                 painter,
-                rect.left() + 13.0,
-                rect.top() + 9.0,
-                rect.width() - 153.0,
-                name,
-                mono(12.0),
-                p.ink,
+                rect.left(),
+                y,
+                rect.width() - room - 8.0,
+                left,
+                fonts[0].clone(),
+                ink,
                 false,
             );
-            let value = format!(
-                "{} · {} cr",
-                number(num(m, "requests"), 0),
-                number(num(m, "reported_credits"), 2)
-            );
             cell(
                 painter,
-                rect.right() - 140.0,
-                rect.top() + 9.0,
-                140.0,
-                &value,
-                mono(11.5),
+                rect.right() - room,
+                y,
+                room,
+                right,
+                fonts[1].clone(),
                 p.muted,
                 true,
             );
-            let bar = Rect::from_min_size(rect.left_top() + vec2(0.0, 21.0), vec2(rect.width(), 4.0));
-            painter.rect_filled(bar, CornerRadius::same(2), soft);
-            painter.rect_filled(
-                Rect::from_min_size(bar.min, vec2(bar.width() * share, 4.0)),
-                CornerRadius::same(2),
-                bar_color,
-            );
-        }
-    });
+        };
+        let credits = format!("{} cr", number(used, 2));
+        line(
+            9.0,
+            text(a, "account"),
+            &credits,
+            90.0,
+            [medium(12.5), mono(11.5)],
+            p.ink,
+        );
+        let tokens = format!(
+            "{} sent · {} received · {} req",
+            compact(num(a, "input_tokens")),
+            compact(num(a, "output_tokens")),
+            number(num(a, "requests"), 0)
+        );
+        let percent = format!("{}%", number(share * 100.0, 0));
+        line(25.0, &tokens, &percent, 34.0, [regular(11.5), mono(11.5)], p.muted);
+        let bar = Rect::from_min_size(rect.left_top() + vec2(0.0, 37.0), vec2(rect.width(), 4.0));
+        painter.rect_filled(bar, CornerRadius::same(2), p.fill);
+        painter.rect_filled(
+            Rect::from_min_size(bar.min, vec2(bar.width() * share as f32, 4.0)),
+            CornerRadius::same(2),
+            p.accent,
+        );
+    }
+}
+
+fn models(ui: &mut Ui, list: &[Value], height: f32) {
+    let p = palette(ui);
+    let most = list.iter().map(|m| num(m, "requests")).fold(1.0, f64::max);
+    for m in list.iter().take((height / 34.0).clamp(1.0, 8.0) as usize) {
+        let name = text(m, "model");
+        let (soft, bar_color) = model_colors(p, name);
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+        let share = (num(m, "requests") / most) as f32;
+        let painter = ui.painter();
+        painter.circle_filled(egui::pos2(rect.left() + 4.0, rect.top() + 9.0), 3.2, bar_color);
+        cell(
+            painter,
+            rect.left() + 13.0,
+            rect.top() + 9.0,
+            rect.width() - 153.0,
+            name,
+            mono(12.0),
+            p.ink,
+            false,
+        );
+        let value = format!(
+            "{} · {} cr",
+            number(num(m, "requests"), 0),
+            number(num(m, "reported_credits"), 2)
+        );
+        cell(
+            painter,
+            rect.right() - 140.0,
+            rect.top() + 9.0,
+            140.0,
+            &value,
+            mono(11.5),
+            p.muted,
+            true,
+        );
+        let bar = Rect::from_min_size(rect.left_top() + vec2(0.0, 21.0), vec2(rect.width(), 4.0));
+        painter.rect_filled(bar, CornerRadius::same(2), soft);
+        painter.rect_filled(
+            Rect::from_min_size(bar.min, vec2(bar.width() * share, 4.0)),
+            CornerRadius::same(2),
+            bar_color,
+        );
+    }
 }
 
 #[cfg(test)]

@@ -60,6 +60,10 @@ fn state(a: &Value) -> (State, String) {
         (State::Ready, "Ready".into())
     }
 }
+/// The account the next request uses: the first that can be, as the server picks it.
+fn in_use(list: &[Value]) -> Option<usize> {
+    list.iter().position(|a| state(a).0 == State::Ready)
+}
 fn kind(a: &Value) -> String {
     match (text(a, "kind"), text(a, "keySource")) {
         ("ide", _) => "Kiro IDE sign-in on this computer".into(),
@@ -105,6 +109,9 @@ impl Hydra {
         if let Some(e) = &self.settings.kiro.error {
             notice(ui, e, true);
         }
+        // A gateway answers with an account of its own.
+        let gateway = self.connections.value.as_ref().is_some_and(|c| c["mode"] == "gateway");
+        let used = in_use(&list).filter(|_| !gateway);
         scroll().show(ui, |ui| {
             centered(ui, 1080.0, |ui| {
                 if list.is_empty() && self.settings.kiro.error.is_none() {
@@ -114,7 +121,7 @@ impl Hydra {
                 }
                 for (i, a) in list.iter().enumerate() {
                     card(ui, |ui| {
-                        self.account_row(ui, &list, i, a);
+                        self.account_row(ui, &list, i, a, used == Some(i));
                     });
                     ui.add_space(10.0);
                 }
@@ -124,7 +131,7 @@ impl Hydra {
         self.account_form(&ctx);
     }
 
-    fn account_row(&mut self, ui: &mut Ui, list: &[Value], place: usize, a: &Value) {
+    fn account_row(&mut self, ui: &mut Ui, list: &[Value], place: usize, a: &Value, used: bool) {
         let p = palette(ui);
         let (id, name) = (text(a, "id").to_owned(), text(a, "name").to_owned());
         let (state, why) = state(a);
@@ -181,9 +188,12 @@ impl Hydra {
                 {
                     self.test_account(&id);
                 }
+                if used {
+                    status(ui, p.accent, "In use");
+                }
                 if place > 0
-                    && button(ui, "Move to top", Look::Normal)
-                        .on_hover_text("Use this account first")
+                    && button(ui, "Use first", Look::Normal)
+                        .on_hover_text("Move this account to the top")
                         .clicked()
                 {
                     let rest = list.iter().map(|o| text(o, "id")).filter(|o| *o != id);
@@ -307,6 +317,13 @@ mod tests {
         let resting = s(json!({ "restingUntil": 1, "restReason": "Out of credits." }));
         assert!(resting.0 == State::Resting && resting.1.ends_with("Out of credits."));
         assert_eq!(s(json!({ "off": false, "problem": null })).0, State::Ready);
+    }
+
+    #[test]
+    fn the_account_in_use_is_the_first_that_can_be() {
+        let (off, resting, ready) = (json!({ "off": true }), json!({ "restingUntil": 1 }), json!({}));
+        assert_eq!(in_use(&[off.clone(), resting.clone(), ready.clone(), ready]), Some(2));
+        assert_eq!(in_use(&[off, resting]), None);
     }
 
     #[test]

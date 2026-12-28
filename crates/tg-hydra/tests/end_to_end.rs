@@ -731,6 +731,12 @@ async fn the_next_account_takes_over_when_the_first_is_out_of_credit() {
     assert_eq!(h.ask("two").await.0, 200);
     assert_eq!(h.seen.take(), ["empty", "cli", "kiro two"]);
     assert_eq!(h.history().await[0]["account"], "Kiro CLI");
+    let used = h.api("GET", "/api/overview?period=day", None).await["accounts"].clone();
+    assert!(
+        used.as_array()
+            .is_some_and(|l| l.iter().any(|a| a["account"] == "Kiro CLI" && a["requests"] == 1)),
+        "{used}"
+    );
     // The order and what is switched off are the user's.
     h.ok(&["account", "first", "kiro cli"]);
     h.ok(&["account", "off", "API key"]);

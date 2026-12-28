@@ -61,6 +61,22 @@ ON CONFLICT(hour,provider,client,model) DO UPDATE SET
   saved_tokens=saved_tokens+excluded.saved_tokens, cache_hits=cache_hits+excluded.cache_hits,
   latency_sum=latency_sum+excluded.latency_sum, latency_count=latency_count+1";
 
+/// Totals per Kiro account, apart from `stats_hourly`, whose rows are per client and model.
+const ACCOUNT_STATS: &str = "
+CREATE TABLE stats_accounts (
+  hour INTEGER NOT NULL, account TEXT NOT NULL, requests INTEGER NOT NULL, input_tokens INTEGER NOT NULL,
+  output_tokens INTEGER NOT NULL, reported_credits REAL NOT NULL, PRIMARY KEY(hour, account));
+INSERT INTO stats_accounts
+SELECT started/3600000, account, COUNT(*), SUM(input_tokens), SUM(output_tokens), COALESCE(SUM(reported_credits),0.0)
+FROM requests WHERE account IS NOT NULL AND status<>0 GROUP BY 1,2";
+/// The same for one finished row. Without an account (a gateway, the reply cache) none paid.
+const RECORD_ACCOUNT: &str = "
+INSERT INTO stats_accounts
+SELECT started/3600000, account, 1, input_tokens, output_tokens, COALESCE(reported_credits,0)
+FROM requests WHERE id=?1 AND account IS NOT NULL
+ON CONFLICT(hour,account) DO UPDATE SET requests=requests+1, input_tokens=input_tokens+excluded.input_tokens,
+  output_tokens=output_tokens+excluded.output_tokens, reported_credits=reported_credits+excluded.reported_credits";
+
 /// First prompt of each hour: the main session or another client, not Claude Code's side
 /// calls, its 1-token probe, or tg-hydra's own summaries.
 const RECORD_PROMPT: &str = "
@@ -163,13 +179,20 @@ impl Db {
     pub fn memory() -> Result<Db> {
         Self::init(Connection::open_in_memory()?)
     }
-    fn init(c: Connection) -> Result<Db> {
+    fn init(mut c: Connection) -> Result<Db> {
         c.execute_batch(SCHEMA)?;
         // Added after 0.1.0.
         let sql = "SELECT COUNT(*) FROM pragma_table_info('requests') WHERE name='account'";
         if c.query_row(sql, [], |r| r.get::<_, i64>(0))? == 0 {
             c.execute("ALTER TABLE requests ADD COLUMN account TEXT", [])?;
         }
+        // Added after 1.0.0: made once, from the history there is.
+        let tx = c.transaction()?;
+        let sql = "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='stats_accounts'";
+        if tx.query_row(sql, [], |r| r.get::<_, i64>(0))? == 0 {
+            tx.execute_batch(ACCOUNT_STATS)?;
+        }
+        tx.commit()?;
         Ok(Db(Mutex::new(c)))
     }
     fn conn(&self) -> MutexGuard<'_, Connection> {
@@ -244,6 +267,7 @@ impl Db {
         }
         Self::update(&tx, id, values)?;
         tx.execute(RECORD_STATS, [id])?;
+        tx.execute(RECORD_ACCOUNT, [id])?;
         tx.execute(RECORD_PROMPT, [id])?;
         if let Some(p) = payload {
             tx.execute(
@@ -347,6 +371,14 @@ impl Db {
             "SELECT {keys}, {AGGREGATE} FROM stats_hourly WHERE hour>=? AND hour<?{extra} GROUP BY {keys} ORDER BY requests DESC"
         );
         self.rows(&sql, hours(from, to))
+    }
+    /// What each Kiro account was used for, the one that spent most first.
+    pub fn accounts(&self, from: i64, to: i64) -> Result<Vec<Value>> {
+        let sql = "SELECT account, SUM(requests) AS requests, SUM(input_tokens) AS input_tokens, \
+                   SUM(output_tokens) AS output_tokens, SUM(reported_credits) AS reported_credits \
+                   FROM stats_accounts WHERE hour>=? AND hour<? GROUP BY account \
+                   ORDER BY SUM(reported_credits) DESC, SUM(input_tokens) DESC";
+        self.rows(sql, hours(from, to))
     }
     /// Totals per hour (epoch hour) for charts, oldest first.
     pub fn hourly(&self, from: i64, to: i64) -> Result<Vec<Value>> {
@@ -506,6 +538,47 @@ mod tests {
         let day = |tz: i64| db.daily(0, 10 * HOUR, tz).unwrap();
         assert_eq!((&day(420)[0]["day"], &day(420)[0]["requests"]), (&json!(0), &json!(2)));
         assert_eq!(day(1200)[0]["day"], 1);
+    }
+
+    #[test]
+    fn accounts_are_counted_apart_and_survive_clearing() {
+        let db = Db::memory().unwrap();
+        let by = |name: &str, credits: f64| {
+            vec![
+                ("account", name.to_owned().into()),
+                ("reported_credits", credits.into()),
+                ("output_tokens", 3.into()),
+            ]
+        };
+        finished(&db, "a", 200, by("Home", 0.5));
+        finished(&db, "b", 200, by("Work", 2.0));
+        finished(&db, "c", 502, by("Home", 0.25));
+        // A gateway or the reply cache answered: no account paid.
+        finished(&db, "d", 200, vec![]);
+        db.finish_request("a", by("Home", 9.0), None, 0).unwrap();
+        db.clear_history(None).unwrap();
+        let list = db.accounts(0, 10 * HOUR).unwrap();
+        let home = json!({ "account": "Home", "requests": 2, "input_tokens": 20, "output_tokens": 6, "reported_credits": 0.75 });
+        assert_eq!((list.len(), &list[0]["account"], &list[1]), (2, &json!("Work"), &home));
+        assert!(db.accounts(6 * HOUR, 10 * HOUR).unwrap().is_empty());
+    }
+
+    #[test]
+    fn accounts_of_an_older_history_are_counted_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("h.db");
+        let db = Db::open(&path).unwrap();
+        finished(&db, "a", 200, vec![("account", "Home".to_owned().into())]);
+        db.insert_request("running", 5 * HOUR, "/v1/messages", "c").unwrap();
+        db.update_request("running", vec![("account", "Home".to_owned().into())])
+            .unwrap();
+        // As a version without these totals left it.
+        db.conn().execute("DROP TABLE stats_accounts", []).unwrap();
+        drop(db);
+        for _ in 0..2 {
+            let list = Db::open(&path).unwrap().accounts(0, 10 * HOUR).unwrap();
+            assert_eq!((list.len(), &list[0]["requests"]), (1, &json!(1)));
+        }
     }
 
     #[test]
