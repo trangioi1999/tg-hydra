@@ -41,34 +41,51 @@ impl Credits {
             return;
         };
         for c in value["credits"].as_array().into_iter().flatten() {
-            let (left, rest, share) = left(c);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                ui.label(RichText::new(left).font(semibold(14.0)));
-                muted(ui, rest);
-            });
+            let (used, limit, share) = spent_of(c);
             ui.scope(|ui| {
                 ui.set_max_width(ui.available_width().min(360.0));
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.label(RichText::new(used).font(semibold(15.0)));
+                    muted(ui, limit);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        muted(ui, format!("{}%", (share * 100.0).round() as i32));
+                    });
+                });
                 meter(ui, share);
+                if let Some(at) = c["resetAt"].as_i64().and_then(chrono::DateTime::from_timestamp_millis) {
+                    let ends = if text(c, "label") == "Credits" {
+                        "Resets"
+                    } else {
+                        "Expires"
+                    };
+                    let day = at.with_timezone(&chrono::Local).date_naive();
+                    muted(ui, format!("{ends} {}", until(day, chrono::Local::now().date_naive())));
+                }
             });
         }
     }
 }
-/// What is left, the words after it, and the share that is used.
-fn left(c: &Value) -> (String, String, f32) {
+/// What is used, the limit in words, and the share that is used.
+fn spent_of(c: &Value) -> (String, String, f32) {
     let (used, limit) = (num(c, "used"), num(c, "limit"));
-    let (kind, ends) = match text(c, "label") {
-        "Trial" => ("trial credits", "Expires"),
-        "Bonus" => ("bonus credits", "Expires"),
-        _ => ("credits", "Resets"),
+    let kind = match text(c, "label") {
+        "Trial" => "trial credits",
+        "Bonus" => "bonus credits",
+        _ => "credits",
     };
-    let day = c["resetAt"]
-        .as_i64()
-        .and_then(chrono::DateTime::from_timestamp_millis)
-        .map(|t| format!(" · {ends} {}", t.with_timezone(&chrono::Local).format("%b %-d")));
-    let rest = format!("of {} {kind} left{}", number(limit, 0), day.unwrap_or_default());
     let share = if limit > 0.0 { (used / limit) as f32 } else { 0.0 };
-    (number((limit - used).max(0.0), 1), rest, share)
+    (number(used, 1), format!("/ {} {kind}", number(limit, 0)), share)
+}
+/// A day as how far off it is, and its date.
+fn until(day: chrono::NaiveDate, today: chrono::NaiveDate) -> String {
+    let date = day.format("%b %-d");
+    match (day - today).num_days() {
+        0 => format!("today ({date})"),
+        1 => format!("tomorrow ({date})"),
+        n if n > 1 => format!("in {n} days ({date})"),
+        _ => date.to_string(),
+    }
 }
 /// Whether to ask for the credits by itself. Asking can renew a sign-in, which may sign its
 /// own program out, so one that is switched off is left alone.
@@ -406,12 +423,15 @@ mod tests {
     }
 
     #[test]
-    fn credits_show_what_is_left() {
-        let (n, rest, share) = left(&json!({ "label": "Credits", "used": 15.9, "limit": 1000 }));
-        assert_eq!((n.as_str(), rest.as_str()), ("984.1", "of 1,000 credits left"));
-        assert!((share - 0.0159).abs() < 1e-6);
-        // Kiro lets some plans go over.
-        assert_eq!(left(&json!({ "label": "Trial", "used": 60, "limit": 50 })).0, "0");
+    fn credits_show_what_is_used_of_the_limit() {
+        let (used, limit, share) = spent_of(&json!({ "label": "Credits", "used": 7503, "limit": 10000 }));
+        assert_eq!((used.as_str(), limit.as_str()), ("7,503", "/ 10,000 credits"));
+        assert!((share - 0.7503).abs() < 1e-6);
+        let day = |d| chrono::NaiveDate::from_ymd_opt(2027, 1, d).unwrap();
+        assert_eq!(until(day(3), day(1)), "in 2 days (Jan 3)");
+        assert_eq!(until(day(2), day(1)), "tomorrow (Jan 2)");
+        assert_eq!(until(day(1), day(1)), "today (Jan 1)");
+        assert_eq!(until(day(1), day(2)), "Jan 1");
     }
 
     #[test]
