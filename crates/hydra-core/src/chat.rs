@@ -15,7 +15,9 @@ use crate::protocol::{
     ApiMode, Conversation, Prepared, build_payload, estimate_tokens, estimate_value, get, get_str, list, model_id,
     prepare, to_json,
 };
-use crate::routes::{GatewayEntry, Mode, Route, explain, gateway_secret, proxy_auth, scrub};
+use crate::routes::{
+    GatewayEntry, Mode, Route, explain, gateway_secret, headers_secret, parse_headers, proxy_auth, scrub,
+};
 use crate::settings::Settings;
 use crate::upstream_stream::{Completion, Delta, EventDecoder, StopReason};
 use axum::body::{Body, Bytes};
@@ -35,7 +37,7 @@ const MAX_RUNNING: usize = 64;
 const QUEUE_MAX: Duration = Duration::from_secs(300);
 const MAX_OUTPUT: usize = 16 * 1024 * 1024;
 /// Marks requests this server forwards, so a gateway that leads back here is noticed.
-const HOP: &str = "x-tg-hydra";
+pub const HOP: &str = "x-tg-hydra";
 
 type Head = (u16, HeaderMap);
 /// Response headers of an answer; names are fixed in the code.
@@ -1015,11 +1017,17 @@ pub fn gateway_token(app: &App, g: &GatewayEntry, request: reqwest::RequestBuild
     } else {
         None
     };
-    Ok(match token {
+    let request = match token {
         Some(t) if g.api_key_header => request.header("x-api-key", t),
         Some(t) => request.header("authorization", format!("Bearer {t}")),
         None => request,
-    })
+    };
+    if g.headers.is_empty() {
+        return Ok(request);
+    }
+    let text = app.secrets.get(&headers_secret(&g.id))?.unwrap_or_default();
+    // They replace what is there, as Claude Code's own custom headers do.
+    Ok(request.headers(parse_headers(&text)?))
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -10,7 +10,7 @@ Dùng Claude Code và Claude Desktop với tài khoản Kiro qua một server ch
 - **Bốn chế độ**, đổi giữa chừng không cần mở lại phiên:
   - **Local**: từ máy bạn thẳng tới Kiro.
   - **Proxy**: tới Kiro qua proxy http, https, socks5 hoặc socks5h.
-  - **Gateway**: chuyển cho một gateway tương thích Anthropic (tg-gateway, LiteLLM...).
+  - **Gateway**: chuyển cho một gateway tương thích Anthropic (tg-gateway, LiteLLM...). Dán khối `env` của Claude Code là xong, kể cả `ANTHROPIC_CUSTOM_HEADERS`. Gateway dùng đăng nhập claude.ai của Claude Code thì không đi qua đây được.
   - **Off**: Claude chạy như khi chưa cài. Áp dụng cho phiên mới.
 - **Log trực tiếp** cho cả ba chế độ: model, trạng thái, thời gian, token, credit, từng bước và câu trả lời đang chạy. Proxy hỏng thì báo lỗi, không lén đi thẳng.
 - **Overview**: số yêu cầu, credit và token theo ngày, tuần, tháng, lịch hoạt động, credit Kiro còn lại, và nút thử từng kết nối.
@@ -87,7 +87,7 @@ cargo build --release
 - Server chỉ nghe ở `127.0.0.1`, đòi khoá riêng của máy và từ chối mọi yêu cầu đến từ trang web.
 - Khi đang nối Claude Code, `settings.json` của nó chứa khoá này nên chỉ bạn đọc được (quyền `600`). Gỡ ra thì quyền cũ trở lại. Trên máy nhiều người dùng, nếu từng chạy bản 1.0.0 thì nên thay khoá: `tg-hydra setup --new-key`, rồi mở lại các phiên Claude.
 - Server phải chứng minh nó biết khoá trước khi tg-hydra tin. Nếu chương trình khác chiếm cổng, prompt bị chặn lại thay vì gửi tới đó.
-- API key, token gateway và mật khẩu proxy nằm trong Keychain (macOS), Credential Manager (Windows) hoặc Secret Service (Linux). Không ghi vào log.
+- API key, token và header riêng của gateway, mật khẩu proxy nằm trong Keychain (macOS), Credential Manager (Windows) hoặc Secret Service (Linux). Không ghi vào log.
 - Lịch sử nằm trong `~/.tg-hydra`. Nội dung prompt **không** được lưu, trừ khi bạn bật trong Settings.
 - Đăng nhập của Kiro IDE và Kiro CLI chỉ được đọc, không ghi. Khi token hết hạn, tg-hydra tự làm mới bản của mình, việc này có thể khiến chương trình đó phải đăng nhập lại. Đừng dùng chung một đăng nhập Kiro IDE cho cả tg-hydra và tg-gateway trên Cloudflare.
 - Cấu hình ghi vào Claude Desktop không chứa khoá: app chạy `tg-hydra desktop-key` để lấy.

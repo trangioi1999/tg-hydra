@@ -4,8 +4,9 @@ use crate::error::{HttpError, Result, err};
 use crate::protocol::{get_str, to_json};
 use crate::secrets::Secrets;
 use regex::Regex;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -69,8 +70,12 @@ impl ModelMap {
             .find(|(name, to)| model.contains(name) && !to.is_empty())
             .map(|(_, to)| to.as_str());
         tier.or(Some(self.default.as_str()))
-            .filter(|to| !to.is_empty() && *to != model)
+            .filter(|to| !to.is_empty() && *to != model && !is_alias(to))
     }
+}
+/// Claude Code's own short names. It turns them into a model itself; a gateway knows none.
+fn is_alias(model: &str) -> bool {
+    ["default", "best", "opusplan", "opus", "sonnet", "haiku", "fable"].contains(&model)
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -82,6 +87,8 @@ pub struct GatewayEntry {
     /// Send the token as `x-api-key` instead of `Authorization: Bearer`.
     pub api_key_header: bool,
     pub has_token: bool,
+    /// Names of the headers sent along; their values are in the keychain.
+    pub headers: Vec<String>,
     /// Proxy used to reach the gateway: "", "system" or a proxy id.
     pub proxy: String,
     pub map: ModelMap,
@@ -114,6 +121,44 @@ pub fn proxy_secret(id: &str) -> String {
 }
 pub fn gateway_secret(id: &str) -> String {
     format!("gateway/{id}")
+}
+pub fn headers_secret(id: &str) -> String {
+    format!("gateway-headers/{id}")
+}
+
+/// Headers as `ANTHROPIC_CUSTOM_HEADERS` has them: `Name: value`, one per line.
+pub fn parse_headers(text: &str) -> Result<HeaderMap> {
+    // These belong to the request itself.
+    const OWN: [&str; 7] = [
+        "host",
+        "connection",
+        "content-length",
+        "content-type",
+        "transfer-encoding",
+        "accept-encoding",
+        crate::chat::HOP,
+    ];
+    let bad = |m: String| err(400, "invalid_gateway", m);
+    let mut out = HeaderMap::new();
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        // The line is not repeated: it may be a secret.
+        let (name, value) = line
+            .split_once(':')
+            .ok_or_else(|| bad("Write each extra header as Name: value, one per line.".into()))?;
+        let name = HeaderName::try_from(name.trim())
+            .map_err(|_| bad("The name of an extra header has characters that are not allowed.".into()))?;
+        if OWN.contains(&name.as_str()) {
+            return Err(bad(format!("The header {name} is set by tg-hydra. Remove it.")));
+        }
+        let mut value = HeaderValue::try_from(value.trim()).map_err(|_| {
+            bad(format!(
+                "The value of the header {name} has characters that are not allowed."
+            ))
+        })?;
+        value.set_sensitive(true);
+        out.insert(name, value);
+    }
+    Ok(out)
 }
 
 impl Connections {
@@ -193,11 +238,13 @@ impl Connections {
         }
         Ok(id)
     }
-    /// Adds or changes a gateway. `token`: `Some("")` removes the saved one, `None` keeps it.
+    /// Adds or changes a gateway. `token` and `headers` (see [`parse_headers`]): `Some("")`
+    /// removes the saved ones, `None` keeps them.
     pub fn save_gateway(
         &mut self,
         mut e: GatewayEntry,
         token: Option<String>,
+        headers: Option<String>,
         own_port: u16,
         secrets: &dyn Secrets,
     ) -> Result<String> {
@@ -227,6 +274,8 @@ impl Connections {
         if e.name.trim().is_empty() {
             e.name = host_of(&e.url);
         }
+        let names = |h: HeaderMap| h.keys().map(|k| k.as_str().to_owned()).collect::<Vec<_>>();
+        let new_headers = headers.as_deref().map(parse_headers).transpose()?.map(names);
         let old = self.gateways.iter().position(|g| g.id == e.id);
         let previous = old.map(|i| self.gateways[i].clone());
         if previous.is_none() {
@@ -240,7 +289,20 @@ impl Connections {
             previous.as_ref().is_some_and(|p| p.has_token),
             secrets,
         )?;
-        if let Some(p) = previous.filter(|p| p.url == e.url && p.proxy == e.proxy && token.is_none()) {
+        let saved = previous.as_ref().map(|p| p.headers.clone()).unwrap_or_default();
+        let kept = store(
+            &headers_secret(&e.id),
+            headers.as_deref(),
+            moved,
+            !saved.is_empty(),
+            secrets,
+        )?;
+        e.headers = new_headers.unwrap_or(saved);
+        if !kept {
+            e.headers.clear();
+        }
+        let same = token.is_none() && headers.is_none();
+        if let Some(p) = previous.filter(|p| p.url == e.url && p.proxy == e.proxy && same) {
             (e.tested, e.models) = (p.tested, p.models);
         }
         let id = e.id.clone();
@@ -272,6 +334,7 @@ impl Connections {
             ));
         }
         self.gateways.retain(|g| g.id != id);
+        secrets.delete(&headers_secret(id))?;
         secrets.delete(&gateway_secret(id))
     }
 }
@@ -639,30 +702,68 @@ pub fn system_proxy() -> Option<ProxyEntry> {
 }
 
 /// A gateway from a pasted Claude Code `env` block (or a whole settings.json).
-pub fn gateway_from_env(text: &str) -> Result<(GatewayEntry, Option<String>)> {
+#[derive(Debug)]
+pub struct Pasted {
+    pub entry: GatewayEntry,
+    pub token: Option<String>,
+    pub headers: Option<String>,
+    /// What was in the block and is of no use to a gateway, in words for the user.
+    pub unused: Vec<String>,
+}
+pub fn gateway_from_env(text: &str) -> Result<Pasted> {
+    const URL: &str = "ANTHROPIC_BASE_URL";
+    const BEARER: &str = "ANTHROPIC_AUTH_TOKEN";
+    const API_KEY: &str = "ANTHROPIC_API_KEY";
+    const HEADERS: &str = "ANTHROPIC_CUSTOM_HEADERS";
+    const MODELS: [&str; 4] = [
+        "ANTHROPIC_MODEL",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    ];
     let bad = |m: &str| err(400, "invalid_gateway", m);
-    let v: Value = serde_json::from_str(text.trim()).map_err(|_| bad("The pasted text is not JSON."))?;
+    // The block is often copied as it stands in the file: `"env": {…},` without the braces.
+    let text = text.trim();
+    let v: Value = serde_json::from_str(text)
+        .or_else(|_| serde_json::from_str(&format!("{{{}}}", text.trim_end_matches(','))))
+        .map_err(|_| bad("The pasted text is not JSON."))?;
     let env = v.get("env").unwrap_or(&v);
     let get = |k: &str| get_str(env, k).map(str::trim).unwrap_or_default().to_owned();
-    let url = get("ANTHROPIC_BASE_URL");
+    let url = get(URL);
     if url.is_empty() {
         return Err(bad("ANTHROPIC_BASE_URL not found in the JSON."));
     }
-    let bearer = get("ANTHROPIC_AUTH_TOKEN");
-    let api_key = get("ANTHROPIC_API_KEY");
-    let entry = GatewayEntry {
-        url,
-        api_key_header: bearer.is_empty() && !api_key.is_empty(),
-        map: ModelMap {
-            default: get("ANTHROPIC_MODEL"),
-            opus: get("ANTHROPIC_DEFAULT_OPUS_MODEL"),
-            sonnet: get("ANTHROPIC_DEFAULT_SONNET_MODEL"),
-            haiku: get("ANTHROPIC_DEFAULT_HAIKU_MODEL"),
+    let known = |k: &str| [URL, BEARER, API_KEY, HEADERS].contains(&k) || MODELS.contains(&k);
+    let keys = env.as_object().into_iter().flat_map(Map::keys);
+    let mut unused: Vec<String> = keys.filter(|k| !known(k)).cloned().collect();
+    let [default, opus, sonnet, haiku] = MODELS.map(|k| {
+        let value = get(k);
+        // Claude Code takes this mark off before it sends the name.
+        let model = value.strip_suffix("[1m]").unwrap_or(&value);
+        if is_alias(model) {
+            unused.push(format!("{k} ({value})"));
+            return String::new();
+        }
+        model.to_owned()
+    });
+    let (bearer, api_key) = (get(BEARER), get(API_KEY));
+    let filled = |s: String| Some(s).filter(|s| !s.is_empty());
+    Ok(Pasted {
+        entry: GatewayEntry {
+            url,
+            api_key_header: bearer.is_empty() && !api_key.is_empty(),
+            map: ModelMap {
+                default,
+                opus,
+                sonnet,
+                haiku,
+            },
+            ..Default::default()
         },
-        ..Default::default()
-    };
-    let token = if bearer.is_empty() { api_key } else { bearer };
-    Ok((entry, Some(token).filter(|t| !t.is_empty())))
+        token: filled(if bearer.is_empty() { api_key } else { bearer }),
+        headers: filled(get(HEADERS)),
+        unused,
+    })
 }
 
 impl Connections {
@@ -729,9 +830,9 @@ mod tests {
             "https://evil.example#@gw.example",
             r"https://evil.example\@gw.example",
         ] {
-            assert!(c.save_gateway(gateway(bad), None, 8787, &s).is_err(), "{bad}");
+            assert!(c.save_gateway(gateway(bad), None, None, 8787, &s).is_err(), "{bad}");
         }
-        c.save_gateway(gateway("https://gw.example/v1/"), Some("tok".into()), 8787, &s)
+        c.save_gateway(gateway("https://gw.example/v1/"), Some("tok".into()), None, 8787, &s)
             .unwrap();
         assert_eq!(c.gateways[0].url, "https://gw.example");
         assert!(c.gateways[0].has_token);
@@ -761,28 +862,83 @@ mod tests {
         let s = FileStore::new(dir.path());
         let mut c = Connections::default();
         let id = c
-            .save_gateway(gateway("https://gw.example"), Some("tok".into()), 8787, &s)
+            .save_gateway(gateway("https://gw.example"), Some("tok".into()), None, 8787, &s)
             .unwrap();
         let mut e = c.gateways[0].clone();
         e.url = "https://gw.example/api".into();
-        c.save_gateway(e.clone(), None, 8787, &s).unwrap();
+        c.save_gateway(e.clone(), None, None, 8787, &s).unwrap();
         assert!(c.gateways[0].has_token);
         e.url = "http://gw.example/api".into();
-        c.save_gateway(e, None, 8787, &s).unwrap();
+        c.save_gateway(e, None, None, 8787, &s).unwrap();
         assert!(!c.gateways[0].has_token, "not sent without encryption");
         assert_eq!(s.get(&gateway_secret(&id)).unwrap(), None);
     }
 
     #[test]
     fn pasted_env() {
-        let (g, token) = gateway_from_env(
+        let p = gateway_from_env(
             r#"{"env":{"ANTHROPIC_BASE_URL":"https://gw","ANTHROPIC_API_KEY":" k ","ANTHROPIC_DEFAULT_HAIKU_MODEL":"small"}}"#,
         )
         .unwrap();
-        assert_eq!((g.api_key_header, token.as_deref()), (true, Some("k")));
-        assert_eq!(g.map.apply("claude-haiku-4.5"), Some("small"));
-        assert_eq!(g.map.apply("claude-opus-4.5"), None);
+        assert_eq!((p.entry.api_key_header, p.token.as_deref()), (true, Some("k")));
+        assert_eq!(p.entry.map.apply("claude-haiku-4.5"), Some("small"));
+        assert_eq!(p.entry.map.apply("claude-opus-4.5"), None);
+        assert!(p.headers.is_none() && p.unused.is_empty());
         assert!(gateway_from_env("{}").is_err());
+    }
+
+    #[test]
+    fn a_pasted_short_name_is_no_model_and_the_rest_is_named() {
+        // As copied out of settings.json, with the comma behind it.
+        let p = gateway_from_env(
+            r#""env": {"ANTHROPIC_BASE_URL":"https://gw","ANTHROPIC_MODEL":"opusplan","ANTHROPIC_DEFAULT_OPUS_MODEL":"claude-opus-5-5[1m]",
+            "ANTHROPIC_CUSTOM_HEADERS":"X-Proxy-Token: s3cret","CLAUDE_AUTOCOMPACT_PCT_OVERRIDE":"60"},"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (p.entry.map.default.as_str(), p.entry.map.opus.as_str()),
+            ("", "claude-opus-5-5")
+        );
+        assert_eq!(p.headers.as_deref(), Some("X-Proxy-Token: s3cret"));
+        assert_eq!(
+            p.unused,
+            ["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE", "ANTHROPIC_MODEL (opusplan)"]
+        );
+        // One that an earlier version saved.
+        let map = ModelMap {
+            default: "opusplan".into(),
+            ..Default::default()
+        };
+        assert_eq!(map.apply("claude-fable-5"), None);
+    }
+
+    #[test]
+    fn extra_headers_are_kept_like_a_token() {
+        let h = parse_headers("X-Proxy-Token: a:b\n\n CF-Access-Client-Id : c ").unwrap();
+        assert!(h.len() == 2 && h["x-proxy-token"] == "a:b" && h["cf-access-client-id"] == "c");
+        for bad in ["no colon", "Host: x", "X-Tg-Hydra: 1", "bad name: x", "X-A: \u{1}"] {
+            let e = parse_headers(bad).unwrap_err();
+            assert!(!e.message.contains("no colon"), "{}", e.message);
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let s = FileStore::new(dir.path());
+        let mut c = Connections::default();
+        let text = || Some("X-Proxy-Token: s3cret".to_owned());
+        let id = c.save_gateway(gateway("https://gw"), None, text(), 8787, &s).unwrap();
+        let mut e = c.gateways[0].clone();
+        assert_eq!(e.headers, ["x-proxy-token"]);
+        assert!(!c.to_json().contains("s3cret"));
+        // Kept with a new name, gone with a new address or an empty text.
+        (e.name, e.headers) = ("new".into(), vec![]);
+        c.save_gateway(e.clone(), None, None, 8787, &s).unwrap();
+        assert_eq!(c.gateways[0].headers, ["x-proxy-token"]);
+        e.url = "https://other".into();
+        c.save_gateway(e.clone(), None, None, 8787, &s).unwrap();
+        assert!(c.gateways[0].headers.is_empty() && s.get(&headers_secret(&id)).unwrap().is_none());
+        c.save_gateway(e.clone(), None, text(), 8787, &s).unwrap();
+        c.save_gateway(e, None, Some(String::new()), 8787, &s).unwrap();
+        assert!(c.gateways[0].headers.is_empty() && s.get(&headers_secret(&id)).unwrap().is_none());
     }
 
     #[test]

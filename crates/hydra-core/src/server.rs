@@ -759,27 +759,32 @@ async fn delete_proxy(State(app): Shared, Path(id): Path<String>) -> Result<Resp
     blocking(move || app.change_connections(|c| c.delete_proxy(&id, app.secrets.as_ref()))).await?;
     ok(json!({ "ok": true }))
 }
-/// `{"entry": GatewayEntry, "token": …}`, or `{"env": "<pasted JSON>"}` with an entry that
+/// `{"entry": GatewayEntry, "token": …, "headers": "Name: value\n…"}`, or `{"env": "<pasted JSON>"}` with an entry that
 /// only carries the name and proxy.
 async fn save_gateway(State(app): Shared, request: Request) -> Result<Response> {
     let v = body(request).await?;
     let mut e: GatewayEntry = entry(&v)?;
     let mut token = get_str(&v, "token").map(str::to_owned);
+    let mut headers = get_str(&v, "headers").map(str::to_owned);
+    let mut unused = Vec::new();
     if let Some(env) = get_str(&v, "env") {
-        let (pasted, secret) = routes::gateway_from_env(env)?;
+        let pasted = routes::gateway_from_env(env)?;
         e = GatewayEntry {
             id: e.id,
             name: e.name,
             proxy: e.proxy,
-            ..pasted
+            ..pasted.entry
         };
-        token = secret.or(token);
+        token = pasted.token.or(token);
+        headers = pasted.headers.or(headers);
+        unused = pasted.unused;
     }
     let app2 = app.clone();
     let port = app.config.port;
     let id =
-        blocking(move || app2.change_connections(|c| c.save_gateway(e, token, port, app2.secrets.as_ref()))).await?;
-    ok(json!({ "id": id }))
+        blocking(move || app2.change_connections(|c| c.save_gateway(e, token, headers, port, app2.secrets.as_ref())))
+            .await?;
+    ok(json!({ "id": id, "unused": unused }))
 }
 async fn delete_gateway(State(app): Shared, Path(id): Path<String>) -> Result<Response> {
     blocking(move || app.change_connections(|c| c.delete_gateway(&id, app.secrets.as_ref()))).await?;
@@ -887,11 +892,12 @@ async fn test_gateway(app: &App, route: &routes::Route) -> Result<(String, Optio
     match (status, &route.proxy) {
         (407, Some(p)) => return Err(proxy_auth(&p.name)),
         (401 | 403, _) => {
-            return Err(err(
-                502,
-                "gateway_token",
-                format!("Gateway rejected the token (HTTP {status})."),
-            ));
+            // Its own words say which credential it misses.
+            let v: Value = r.json().await.unwrap_or_default();
+            let why = v.pointer("/error/message").and_then(Value::as_str).unwrap_or_default();
+            let why: String = why.trim().chars().take(300).collect();
+            let refused = format!("Gateway refused access (HTTP {status}). {}", routes::scrub(&why));
+            return Err(err(502, "gateway_token", refused.trim_end()));
         }
         (200, _) => {}
         (404 | 405, _) => return Ok(("The gateway responds but doesn't list its models".into(), None)),

@@ -31,6 +31,9 @@ struct Form {
     secret: Option<String>,
     has_secret: bool,
     api_key_header: bool,
+    /// None: keep the saved ones. An empty text removes them.
+    headers: Option<String>,
+    header_names: String,
     proxy: String,
     map: [String; 4],
     models: Vec<String>,
@@ -53,6 +56,10 @@ impl Form {
             no_proxy: s("noProxy"),
             has_secret: e["hasPassword"] == true || e["hasToken"] == true,
             api_key_header: e["apiKeyHeader"] == true,
+            header_names: {
+                let names = e["headers"].as_array().into_iter().flatten();
+                names.filter_map(Value::as_str).collect::<Vec<_>>().join(", ")
+            },
             proxy: s("proxy"),
             map,
             models: list.filter_map(|m| m.as_str().map(str::to_owned)).collect(),
@@ -68,7 +75,7 @@ impl Form {
             let map = json!({ "default": default, "opus": opus, "sonnet": sonnet, "haiku": haiku });
             let entry = json!({ "id": self.id, "name": self.name, "url": self.url, "apiKeyHeader": self.api_key_header,
                 "proxy": self.proxy, "map": map, "models": self.models });
-            return json!({ "entry": entry, "token": self.secret });
+            return json!({ "entry": entry, "token": self.secret, "headers": self.headers });
         }
         let entry = json!({ "id": self.id, "name": self.name, "url": self.url, "username": self.username, "noProxy": self.no_proxy });
         json!({ "entry": entry, "password": self.secret })
@@ -549,6 +556,8 @@ impl Hydra {
                         switch(ui, &mut f.api_key_header, label);
                         ui.label(label);
                     });
+                    ui.add_space(4.0);
+                    extra_headers(ui, &mut f);
                 } else {
                     field(
                         ui,
@@ -633,6 +642,9 @@ impl Hydra {
                 Ok(v) => {
                     app.connect.form = None;
                     app.connections.refresh();
+                    if let Some(note) = unused(&v) {
+                        app.say(note, false);
+                    }
                     app.test(if gateway { "gateway" } else { "proxy" }, text(&v, "id"));
                 }
                 Err(e) => {
@@ -645,5 +657,60 @@ impl Hydra {
         if !close && !modal.should_close() {
             self.connect.form = Some(f);
         }
+    }
+}
+
+/// Headers some gateways want besides the token, as in `ANTHROPIC_CUSTOM_HEADERS`.
+fn extra_headers(ui: &mut Ui, f: &mut Form) {
+    ui.label(RichText::new("Extra headers").font(medium(12.5)));
+    let saved = !f.header_names.is_empty() && f.headers.is_none();
+    if saved {
+        ui.horizontal(|ui| {
+            muted(ui, format!("Saved: {}. Type to replace.", f.header_names));
+            if button(ui, "Remove", Look::Quiet).clicked() {
+                f.headers = Some(String::new());
+            }
+        });
+    }
+    let mut lines = f.headers.clone().unwrap_or_default();
+    let edit = egui::TextEdit::multiline(&mut lines)
+        .hint_text("Name: value, one per line")
+        .font(mono(12.0))
+        .desired_rows(2)
+        .desired_width(440.0);
+    if ui.add(edit).changed() {
+        // Emptied again, it is as if nothing had been typed.
+        f.headers = Some(lines).filter(|l| !l.trim().is_empty());
+    }
+}
+/// Says what of a pasted block the gateway has no use for.
+fn unused(saved: &Value) -> Option<String> {
+    let list: Vec<&str> = saved["unused"].as_array()?.iter().filter_map(Value::as_str).collect();
+    (!list.is_empty()).then(|| format!("Saved. Not used here, only by Claude Code itself: {}.", list.join(", ")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_form_keeps_the_saved_headers_until_others_are_typed() {
+        let e = json!({ "id": "g", "headers": ["x-proxy-token", "x-b"] });
+        let mut f = Form::new(true, &e);
+        assert_eq!(
+            (f.header_names.as_str(), &f.body()["headers"]),
+            ("x-proxy-token, x-b", &Value::Null)
+        );
+        f.headers = Some(String::new());
+        assert_eq!(f.body()["headers"], "");
+    }
+
+    #[test]
+    fn what_a_pasted_block_has_too_much_is_said() {
+        assert_eq!(unused(&json!({ "id": "g", "unused": [] })), None);
+        // An older server says nothing about it.
+        assert_eq!(unused(&json!({ "id": "g" })), None);
+        let note = unused(&json!({ "unused": ["A", "ANTHROPIC_MODEL (opusplan)"] })).unwrap();
+        assert!(note.ends_with("A, ANTHROPIC_MODEL (opusplan)."));
     }
 }

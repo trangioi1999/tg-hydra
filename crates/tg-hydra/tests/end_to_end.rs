@@ -20,6 +20,7 @@ const EMPTY_KEY: &str = "ksk_test_empty_5678";
 const CLI_TOKEN: &str = "cli-access-token";
 const PROXY_PASSWORD: &str = "p@ss:word";
 const GATEWAY_TOKEN: &str = "gw-secret-token";
+const GATEWAY_HEADER: &str = "gw-secret-header";
 
 /// What the fakes saw.
 #[derive(Clone, Default)]
@@ -127,7 +128,7 @@ async fn fake_proxy(State(seen): State<Seen>, request: Request) -> Response {
 
 /// An Anthropic-compatible gateway.
 async fn fake_gateway(State(seen): State<Seen>, h: HeaderMap, body: String) -> Response {
-    if h["authorization"] != format!("Bearer {GATEWAY_TOKEN}").as_str() {
+    if h["authorization"] != format!("Bearer {GATEWAY_TOKEN}").as_str() || h["x-proxy-token"] != GATEWAY_HEADER {
         return (
             StatusCode::UNAUTHORIZED,
             r#"{"type":"error","error":{"message":"bad token"}}"#,
@@ -400,7 +401,13 @@ async fn switching_routes_between_requests_and_no_secret_in_any_log() {
         .route("/v1/messages", post(fake_gateway))
         .route(
             "/v1/models",
-            get(|| async { r#"{"data":[{"id":"big"},{"id":"small"}]}"# }),
+            get(|h: HeaderMap| async move {
+                if h.get("x-proxy-token").is_none_or(|t| t != GATEWAY_HEADER) {
+                    let why = r#"{"type":"error","error":{"message":"X-Proxy-Token is missing"}}"#;
+                    return (StatusCode::UNAUTHORIZED, why);
+                }
+                (StatusCode::OK, r#"{"data":[{"id":"big"},{"id":"small"}]}"#)
+            }),
         )
         .with_state(h.seen.clone());
     let gateway = listen("127.0.0.1", gateway).await;
@@ -415,7 +422,7 @@ async fn switching_routes_between_requests_and_no_secret_in_any_log() {
         )
         .await["id"]
         .clone();
-    let env = json!({ "env": { "ANTHROPIC_BASE_URL": format!("http://127.0.0.1:{gateway}"), "ANTHROPIC_AUTH_TOKEN": GATEWAY_TOKEN, "ANTHROPIC_DEFAULT_SONNET_MODEL": "big" } });
+    let env = json!({ "env": { "ANTHROPIC_BASE_URL": format!("http://127.0.0.1:{gateway}"), "ANTHROPIC_AUTH_TOKEN": GATEWAY_TOKEN, "ANTHROPIC_DEFAULT_SONNET_MODEL": "big", "ANTHROPIC_MODEL": "opusplan" } });
     let gw = h
         .api(
             "POST",
@@ -442,6 +449,26 @@ async fn switching_routes_between_requests_and_no_secret_in_any_log() {
                 .await
         }
     };
+    // The gateway's own words, then the header it asks for.
+    let t = test("gateway", gw.clone()).await;
+    assert!(
+        t["ok"] == false && t["message"].as_str().unwrap().contains("X-Proxy-Token is missing"),
+        "{t}"
+    );
+    let mut env = env;
+    env["env"]["ANTHROPIC_CUSTOM_HEADERS"] = json!(format!("X-Proxy-Token: {GATEWAY_HEADER}"));
+    let entry_of = json!({ "id": gw, "name": "tg-gateway" });
+    let saved = h
+        .api(
+            "POST",
+            "/api/connections/gateways",
+            Some(json!({ "entry": entry_of, "env": env.to_string() })),
+        )
+        .await;
+    assert_eq!(
+        (&saved["id"], &saved["unused"]),
+        (&gw, &json!(["ANTHROPIC_MODEL (opusplan)"]))
+    );
 
     // Local.
     assert_eq!(h.ask("one").await.0, 200);
@@ -512,7 +539,15 @@ async fn switching_routes_between_requests_and_no_secret_in_any_log() {
     for f in ["hydra.db", "hydra.db-wal"] {
         stored += &String::from_utf8_lossy(&std::fs::read(h.dir("hydra").join(f)).unwrap_or_default());
     }
-    for secret in [KIRO_KEY, PROXY_PASSWORD, "p%40ss", "YW46", GATEWAY_TOKEN, &h.config.key] {
+    for secret in [
+        KIRO_KEY,
+        PROXY_PASSWORD,
+        "p%40ss",
+        "YW46",
+        GATEWAY_TOKEN,
+        GATEWAY_HEADER,
+        &h.config.key,
+    ] {
         assert!(!stored.contains(secret), "{secret} was stored");
     }
 }
