@@ -87,6 +87,8 @@ pub struct GatewayEntry {
     /// Send the token as `x-api-key` instead of `Authorization: Bearer`.
     pub api_key_header: bool,
     pub has_token: bool,
+    /// Pass on the claude.ai login that Claude Code sends, instead of a token kept here.
+    pub claude_login: bool,
     /// Names of the headers sent along; their values are in the keychain.
     pub headers: Vec<String>,
     /// Proxy used to reach the gateway: "", "system" or a proxy id.
@@ -129,7 +131,7 @@ pub fn headers_secret(id: &str) -> String {
 /// Headers as `ANTHROPIC_CUSTOM_HEADERS` has them: `Name: value`, one per line.
 pub fn parse_headers(text: &str) -> Result<HeaderMap> {
     // These belong to the request itself.
-    const OWN: [&str; 7] = [
+    const OWN: [&str; 8] = [
         "host",
         "connection",
         "content-length",
@@ -137,6 +139,7 @@ pub fn parse_headers(text: &str) -> Result<HeaderMap> {
         "transfer-encoding",
         "accept-encoding",
         crate::chat::HOP,
+        crate::claude::KEY_HEADER,
     ];
     let bad = |m: String| err(400, "invalid_gateway", m);
     let mut out = HeaderMap::new();
@@ -171,6 +174,10 @@ impl Connections {
         found
             .cloned()
             .ok_or_else(|| err(502, "proxy_missing", "No proxy selected. Choose one in Connect."))
+    }
+    /// Whether Claude Code must keep its own login, because the gateway in use wants it.
+    pub fn claude_login(&self) -> bool {
+        self.mode == Mode::Gateway && self.gateways.iter().any(|g| g.id == self.gateway && g.claude_login)
     }
     pub fn route(&self) -> Result<Route> {
         self.route_for(self.mode)
@@ -243,7 +250,7 @@ impl Connections {
     pub fn save_gateway(
         &mut self,
         mut e: GatewayEntry,
-        token: Option<String>,
+        mut token: Option<String>,
         headers: Option<String>,
         own_port: u16,
         secrets: &dyn Secrets,
@@ -267,6 +274,15 @@ impl Connections {
         }
         if is_loopback(url.host_str().unwrap_or_default()) && url.port_or_known_default() == Some(own_port) {
             return Err(bad("This is tg-hydra's own address. Choose another gateway."));
+        }
+        if e.claude_login {
+            if url.scheme() != "https" && !is_loopback(url.host_str().unwrap_or_default()) {
+                return Err(bad(
+                    "Your Claude login is only sent over https://. Change the gateway URL.",
+                ));
+            }
+            // One or the other: both would go in the same header.
+            (token, e.api_key_header) = (Some(String::new()), false);
         }
         if !e.proxy.is_empty() && e.proxy != SYSTEM && !self.proxies.iter().any(|p| p.id == e.proxy) {
             return Err(bad("The proxy chosen for this gateway was not found."));
@@ -301,8 +317,9 @@ impl Connections {
         if !kept {
             e.headers.clear();
         }
-        let same = token.is_none() && headers.is_none();
-        if let Some(p) = previous.filter(|p| p.url == e.url && p.proxy == e.proxy && same) {
+        let same = (token.is_none() || e.claude_login) && headers.is_none();
+        let same = |p: &GatewayEntry| same && p.url == e.url && p.proxy == e.proxy && p.claude_login == e.claude_login;
+        if let Some(p) = previous.filter(same) {
             (e.tested, e.models) = (p.tested, p.models);
         }
         let id = e.id.clone();
@@ -748,10 +765,13 @@ pub fn gateway_from_env(text: &str) -> Result<Pasted> {
     });
     let (bearer, api_key) = (get(BEARER), get(API_KEY));
     let filled = |s: String| Some(s).filter(|s| !s.is_empty());
+    let headers = filled(get(HEADERS));
     Ok(Pasted {
         entry: GatewayEntry {
             url,
             api_key_header: bearer.is_empty() && !api_key.is_empty(),
+            // With no token in the block, Claude Code uses its own login.
+            claude_login: bearer.is_empty() && api_key.is_empty() && headers.is_some(),
             map: ModelMap {
                 default,
                 opus,
@@ -761,7 +781,7 @@ pub fn gateway_from_env(text: &str) -> Result<Pasted> {
             ..Default::default()
         },
         token: filled(if bearer.is_empty() { api_key } else { bearer }),
-        headers: filled(get(HEADERS)),
+        headers,
         unused,
     })
 }
@@ -910,6 +930,43 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(map.apply("claude-fable-5"), None);
+    }
+
+    #[test]
+    fn a_block_without_a_token_means_the_claude_login() {
+        let paste = |more: &str| {
+            let text = format!(r#"{{"ANTHROPIC_BASE_URL":"https://gw",{more}"ANTHROPIC_CUSTOM_HEADERS":"X-A: b"}}"#);
+            gateway_from_env(&text).unwrap()
+        };
+        assert!(!paste(r#""ANTHROPIC_AUTH_TOKEN":"t","#).entry.claude_login);
+        let p = paste("");
+        assert!(p.entry.claude_login);
+        let dir = tempfile::tempdir().unwrap();
+        let s = FileStore::new(dir.path());
+        let mut c = Connections::default();
+        let id = c
+            .save_gateway(gateway("https://gw"), Some("tok".into()), None, 8787, &s)
+            .unwrap();
+        c.gateway = id.clone();
+        c.mode = Mode::Gateway;
+        assert!(!c.claude_login());
+        let mut e = GatewayEntry {
+            id: id.clone(),
+            ..p.entry
+        };
+        c.save_gateway(e.clone(), None, p.headers, 8787, &s).unwrap();
+        // It takes the place of the token.
+        assert!(c.claude_login() && !c.gateways[0].has_token);
+        assert_eq!(s.get(&gateway_secret(&id)).unwrap(), None);
+        c.mode = Mode::Local;
+        assert!(!c.claude_login());
+        e.url = "http://gw".into();
+        assert!(
+            c.save_gateway(e.clone(), None, None, 8787, &s).is_err(),
+            "not without encryption"
+        );
+        e.url = "http://127.0.0.1:9".into();
+        assert!(c.save_gateway(e, None, None, 8787, &s).is_ok());
     }
 
     #[test]

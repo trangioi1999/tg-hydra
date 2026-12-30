@@ -24,6 +24,7 @@ use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::Response;
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
@@ -40,13 +41,13 @@ const MAX_OUTPUT: usize = 16 * 1024 * 1024;
 pub const HOP: &str = "x-tg-hydra";
 
 type Head = (u16, HeaderMap);
-/// Response headers of an answer; names are fixed in the code.
-type Headers = Vec<(&'static str, String)>;
+/// Response headers of an answer.
+type Headers = Vec<(Cow<'static, str>, String)>;
 
 fn header_map(headers: Headers) -> HeaderMap {
     headers
         .into_iter()
-        .filter_map(|(k, v)| Some((HeaderName::from_static(k), HeaderValue::from_str(&v).ok()?)))
+        .filter_map(|(k, v)| Some((HeaderName::try_from(k.as_ref()).ok()?, HeaderValue::from_str(&v).ok()?)))
         .collect()
 }
 
@@ -310,7 +311,7 @@ async fn serve(app: Arc<App>, incoming: Incoming, head: oneshot::Sender<Head>, b
         .insert_request(&rec.id, rec.started, incoming.path, client)
         .and_then(|()| app.db.update_request(&rec.id, vec![("user_agent", agent.into())]));
     if let Err(e) = begun {
-        let headers = vec![("content-type", "application/json".into())];
+        let headers = vec![("content-type".into(), "application/json".into())];
         out.start(500, headers);
         return out.write(error_body(mode, &e, None)).await;
     }
@@ -348,11 +349,11 @@ async fn serve(app: Arc<App>, incoming: Incoming, head: oneshot::Sender<Head>, b
             Last::Tail(Formatter::new(mode, &id, "").error(&e.code, &scrub(&e.message)))
         } else {
             let mut headers = vec![
-                ("content-type", "application/json".into()),
-                ("x-request-id", id.clone()),
+                ("content-type".into(), "application/json".into()),
+                ("x-request-id".into(), id.clone()),
             ];
             if no_retry(&e, rec.sent) {
-                headers.push(("x-should-retry", "false".into()));
+                headers.push(("x-should-retry".into(), "false".into()));
             }
             Last::Reply(headers, error_body(mode, &e, Some(&id)))
         };
@@ -472,16 +473,19 @@ fn routed_model<'a>(model: &str, agent: Option<&str>, s: &'a Settings) -> Option
 }
 
 fn stream_headers(mut headers: Headers) -> Headers {
-    headers.push(("content-type", "text/event-stream; charset=utf-8".into()));
-    headers.push(("x-accel-buffering", "no".into()));
+    headers.push(("content-type".into(), "text/event-stream; charset=utf-8".into()));
+    headers.push(("x-accel-buffering".into(), "no".into()));
     headers
 }
 fn json_headers(mut headers: Headers) -> Headers {
-    headers.push(("content-type", "application/json".into()));
+    headers.push(("content-type".into(), "application/json".into()));
     headers
 }
 fn base_headers(rec: &Record) -> Headers {
-    vec![("x-request-id", rec.id.clone()), ("cache-control", "no-store".into())]
+    vec![
+        ("x-request-id".into(), rec.id.clone()),
+        ("cache-control".into(), "no-store".into()),
+    ]
 }
 
 /// Answers without calling Kiro (a 1-token probe or a cached answer); costs no credit.
@@ -494,7 +498,7 @@ fn replay(rec: &mut Record, mode: ApiMode, p: &Prepared, mut answer: Completion,
     answer.finalize();
     let mut f = Formatter::new(mode, &rec.id, &p.model);
     let mut headers = base_headers(rec);
-    headers.push(("x-tg-hydra-answer", tag.into()));
+    headers.push(("x-tg-hydra-answer".into(), tag.into()));
     let last = if p.stream {
         let mut text = f.start(answer.usage.input_tokens);
         if !answer.text.is_empty() {
@@ -655,7 +659,7 @@ async fn kiro(
     let mut f = Formatter::new(mode, &rec.id, &p.model);
     let mut headers = base_headers(rec);
     if !p.ignored.is_empty() {
-        headers.push(("x-tg-hydra-ignored", p.ignored.join(",")));
+        headers.push(("x-tg-hydra-ignored".into(), p.ignored.join(",")));
     }
     if p.stream {
         out.start(200, stream_headers(headers.clone()));
@@ -1009,7 +1013,35 @@ pub fn gateway_request(
             request = request.header(name, v);
         }
     }
+    if gateway.claude_login {
+        // What Claude Code says about itself goes along with its login.
+        for (name, v) in f.headers {
+            let more = ["anthropic-", "x-claude-code-", "x-stainless-"];
+            let sent = ["anthropic-version", "anthropic-beta", "x-claude-code-session-id"];
+            if more.iter().any(|p| name.as_str().starts_with(p)) && !sent.contains(&name.as_str()) {
+                request = request.header(name, v);
+            }
+        }
+        request = claude_login(app, f.headers, request)?;
+    }
     gateway_token(app, gateway, request)
+}
+/// Passes on the claude.ai login of the client. It is neither kept nor logged, and goes only
+/// to a gateway the user chose it for.
+pub fn claude_login(app: &App, from: &HeaderMap, request: reqwest::RequestBuilder) -> Result<reqwest::RequestBuilder> {
+    let login = from
+        .get("authorization")
+        .filter(|v| !v.is_empty() && v.to_str().is_ok_and(|v| !v.contains(&app.config.key)));
+    // A session opened before still has our key there, and so has Claude Desktop.
+    let mut login = login.cloned().ok_or_else(|| {
+        err(
+            401,
+            "claude_login",
+            "This gateway uses your Claude login. Open a new Claude Code session, and sign in with /login if asked. Claude Desktop can't use this gateway.",
+        )
+    })?;
+    login.set_sensitive(true);
+    Ok(request.header("authorization", login))
 }
 pub fn gateway_token(app: &App, g: &GatewayEntry, request: reqwest::RequestBuilder) -> Result<reqwest::RequestBuilder> {
     let token = if g.has_token {
@@ -1069,9 +1101,12 @@ async fn forward(
     rec.answered(ok);
     rec.sent = ok;
     let mut headers = base_headers(rec);
-    for name in ["content-type", "retry-after", "x-should-retry"] {
-        if let Some(v) = response.headers().get(name).and_then(|v| v.to_str().ok()) {
-            headers.push((name, v.to_owned()));
+    for (name, v) in response.headers() {
+        // `anthropic-…` tells Claude Code how much of the plan is used.
+        let name = name.as_str();
+        let wanted = ["content-type", "retry-after", "x-should-retry", "request-id"].contains(&name);
+        if let (true, Ok(v)) = (wanted || name.starts_with("anthropic-"), v.to_str()) {
+            headers.push((name.to_owned().into(), v.to_owned()));
         }
     }
     let streaming = ok && header(response.headers(), "content-type").starts_with("text/event-stream");

@@ -7,6 +7,10 @@ use serde_json::{Map, Value, json};
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// Carries our key when Claude Code keeps its own login in `Authorization`.
+pub const KEY_HEADER: &str = "x-tg-hydra-key";
+const CUSTOM_HEADERS: &str = "ANTHROPIC_CUSTOM_HEADERS";
+
 /// SessionStart covers a new session; UserPromptSubmit brings the server back when it
 /// stopped while an open session was idle.
 const HOOKS: [&str; 2] = ["SessionStart", "UserPromptSubmit"];
@@ -173,20 +177,40 @@ fn remove(map: &mut Map<String, Value>, s: &State) -> io::Result<()> {
 }
 
 /// The values Claude Code needs. Null removes a key that would override them.
-fn wanted(config: &Config, models: &[String], env: &Map<String, Value>) -> Map<String, Value> {
-    let pick = |tier: &str| models.iter().find(|m| m.contains(tier));
-    let main = pick("sonnet").or(models.first()).cloned().unwrap_or_default();
+/// `login`: it stays signed in to claude.ai, so it gets neither a token, which would replace
+/// the login, nor Kiro's model names.
+fn wanted(config: &Config, models: &[String], login: bool, env: &Map<String, Value>) -> Map<String, Value> {
     let mut out = Map::new();
     let mut set = |k: &str, v: Value| drop(out.insert(k.into(), v));
     set("ANTHROPIC_BASE_URL", json!(config.base_url()));
-    set("ANTHROPIC_AUTH_TOKEN", json!(config.key));
-    set("ANTHROPIC_MODEL", json!(main));
-    for (key, tier) in [
-        ("ANTHROPIC_DEFAULT_OPUS_MODEL", "opus"),
-        ("ANTHROPIC_DEFAULT_SONNET_MODEL", "sonnet"),
-        ("ANTHROPIC_DEFAULT_HAIKU_MODEL", "haiku"),
-    ] {
-        set(key, json!(pick(tier).unwrap_or(&main)));
+    if login {
+        let theirs = env
+            .get(CUSTOM_HEADERS)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        let ours = format!("{KEY_HEADER}: {}", config.key);
+        let lines = if theirs.is_empty() {
+            ours
+        } else {
+            format!("{theirs}\n{ours}")
+        };
+        set(CUSTOM_HEADERS, json!(lines));
+        if env.contains_key("ANTHROPIC_AUTH_TOKEN") {
+            set("ANTHROPIC_AUTH_TOKEN", Value::Null);
+        }
+    } else {
+        let pick = |tier: &str| models.iter().find(|m| m.contains(tier));
+        let main = pick("sonnet").or(models.first()).cloned().unwrap_or_default();
+        set("ANTHROPIC_AUTH_TOKEN", json!(config.key));
+        set("ANTHROPIC_MODEL", json!(main));
+        for (key, tier) in [
+            ("ANTHROPIC_DEFAULT_OPUS_MODEL", "opus"),
+            ("ANTHROPIC_DEFAULT_SONNET_MODEL", "sonnet"),
+            ("ANTHROPIC_DEFAULT_HAIKU_MODEL", "haiku"),
+        ] {
+            set(key, json!(pick(tier).unwrap_or(&main)));
+        }
     }
     if env.contains_key("ANTHROPIC_API_KEY") {
         set("ANTHROPIC_API_KEY", Value::Null);
@@ -220,8 +244,15 @@ fn wanted(config: &Config, models: &[String], env: &Map<String, Value>) -> Map<S
     out
 }
 
-/// Adds or refreshes our entries. Returns whether the file changed.
-pub fn connect(path: &Path, dir: &Path, config: &Config, models: &[String], command: &str) -> io::Result<bool> {
+/// Adds or refreshes our entries (see [`wanted`]). Returns whether the file changed.
+pub fn connect(
+    path: &Path,
+    dir: &Path,
+    config: &Config,
+    models: &[String],
+    login: bool,
+    command: &str,
+) -> io::Result<bool> {
     let current = read(path)?;
     let mut map = parse(path, current.as_deref())?;
     let mut original = current.clone();
@@ -248,6 +279,7 @@ pub fn connect(path: &Path, dir: &Path, config: &Config, models: &[String], comm
     let ours = wanted(
         config,
         models,
+        login,
         map.get("env").and_then(Value::as_object).unwrap_or(&empty),
     );
     let env = map.entry("env").or_insert_with(|| json!({}));
@@ -362,7 +394,10 @@ mod tests {
     }
     impl Case {
         fn connect(&self) -> bool {
-            connect(&self.path, &self.dir, &config(), &models(), "/x/tg-hydra ensure").unwrap()
+            self.connect_as(false)
+        }
+        fn connect_as(&self, login: bool) -> bool {
+            connect(&self.path, &self.dir, &config(), &models(), login, "/x/tg-hydra ensure").unwrap()
         }
         fn text(&self) -> String {
             std::fs::read_to_string(&self.path).unwrap()
@@ -402,6 +437,32 @@ mod tests {
     }
 
     #[test]
+    fn claude_code_can_keep_its_own_login() {
+        const THEIRS: &str =
+            r#"{"env":{"ANTHROPIC_AUTH_TOKEN":"t","ANTHROPIC_MODEL":"opusplan","ANTHROPIC_CUSTOM_HEADERS":"X-A: b"}}"#;
+        let c = case(Some(THEIRS));
+        c.connect();
+        assert!(c.connect_as(true));
+        assert!(!c.connect_as(true), "a second time changes nothing");
+        let env = c.json()["env"].clone();
+        assert_eq!(env["ANTHROPIC_BASE_URL"], "http://127.0.0.1:8787");
+        assert_eq!(env["ANTHROPIC_CUSTOM_HEADERS"], "X-A: b\nx-tg-hydra-key: local");
+        assert!(env.get("ANTHROPIC_AUTH_TOKEN").is_none(), "it would replace the login");
+        assert_eq!(env["ANTHROPIC_MODEL"], "opusplan");
+        assert!(env.get("ANTHROPIC_DEFAULT_OPUS_MODEL").is_none());
+        // Back to a token, without our header.
+        c.connect();
+        let env = c.json()["env"].clone();
+        assert_eq!(
+            (&env["ANTHROPIC_AUTH_TOKEN"], &env["ANTHROPIC_CUSTOM_HEADERS"]),
+            (&json!("local"), &json!("X-A: b"))
+        );
+        c.connect_as(true);
+        disconnect(&c.dir).unwrap();
+        assert_eq!(c.text(), THEIRS);
+    }
+
+    #[test]
     fn edits_made_meanwhile_are_kept() {
         let c = case(Some(MINE));
         c.connect();
@@ -436,7 +497,7 @@ mod tests {
         disconnect(&c.dir).unwrap();
         assert!(!c.path.exists());
         let c = case(Some("{ broken"));
-        assert!(connect(&c.path, &c.dir, &config(), &models(), "x").is_err());
+        assert!(connect(&c.path, &c.dir, &config(), &models(), false, "x").is_err());
         assert_eq!(c.text(), "{ broken");
     }
 

@@ -2,7 +2,7 @@
 //! It listens on 127.0.0.1 only.
 use crate::accounts::{Account, save_key};
 use crate::app::{App, lock, log_row};
-use crate::chat::{Incoming, chat, count_tokens, error_body, gateway_token};
+use crate::chat::{Incoming, chat, claude_login, count_tokens, error_body, gateway_token};
 use crate::context::sha256_hex;
 use crate::db::{Filter, now_ms};
 use crate::error::{HttpError, Result, err, internal};
@@ -79,7 +79,7 @@ fn has_key(h: &HeaderMap, key: &str) -> bool {
         .map(|_| auth[7..].trim());
     // Digests are compared, so timing says nothing about the key.
     let same = |given: &str| !given.is_empty() && sha256_hex(given) == sha256_hex(key);
-    bearer.is_some_and(same) || same(text(h, "x-api-key"))
+    bearer.is_some_and(same) || same(text(h, "x-api-key")) || same(text(h, crate::claude::KEY_HEADER))
 }
 fn own_host(host: &str, port: u16) -> bool {
     ["127.0.0.1", "localhost", "[::1]"]
@@ -218,12 +218,18 @@ async fn health(State(app): Shared, Query(q): Params) -> Response {
     reply(200, body.to_string())
 }
 
-async fn models(State(app): Shared) -> Result<Response> {
+async fn models(State(app): Shared, headers: HeaderMap) -> Result<Response> {
     let route = app.connections().route()?;
     if let Some(g) = &route.gateway {
         let client = app.client(route.proxy.as_ref())?;
-        let request =
-            gateway_token(&app, g, client.get(format!("{}/v1/models", g.url)))?.timeout(Duration::from_secs(20));
+        let request = client
+            .get(format!("{}/v1/models", g.url))
+            .timeout(Duration::from_secs(20));
+        let request = match g.claude_login {
+            true => claude_login(&app, &headers, request)?,
+            false => request,
+        };
+        let request = gateway_token(&app, g, request)?;
         let r = request
             .send()
             .await
@@ -492,12 +498,14 @@ async fn save_settings(State(app): Shared, request: Request) -> Result<Response>
     }
     if old.models != s.models && crate::claude::connected(&app.dir, &app.config) {
         let app = app.clone();
-        blocking(move || {
-            crate::lifecycle::connect_claude(&app.dir, &app.config, &app.settings().models).map_err(claude_error)
-        })
-        .await?;
+        blocking(move || connect_claude(&app)).await?;
     }
     ok(json!({ "settings": s }))
+}
+/// Points Claude Code at this server, the way the connection in use needs it.
+fn connect_claude(app: &App) -> Result<bool> {
+    let login = app.connections().claude_login();
+    crate::lifecycle::connect_claude(&app.dir, &app.config, &app.settings().models, login).map_err(claude_error)
 }
 fn claude_error(e: std::io::Error) -> HttpError {
     err(
@@ -565,13 +573,14 @@ async fn change_port(State(app): Shared, request: Request) -> Result<Response> {
         next.port = port;
         let models = app2.settings().models;
         let claude = crate::claude::connected(&app2.dir, &app2.config);
+        let login = app2.connections().claude_login();
         let desktop = crate::desktop::wanted(&app2.dir);
         let point_at = |config: &crate::config::Config| -> Result<()> {
             config
                 .save(&app2.dir)
                 .map_err(|e| err(500, "config_save", format!("Couldn't save config.json: {e}")))?;
             if claude {
-                crate::lifecycle::connect_claude(&app2.dir, config, &models).map_err(claude_error)?;
+                crate::lifecycle::connect_claude(&app2.dir, config, &models, login).map_err(claude_error)?;
             }
             if desktop {
                 crate::lifecycle::connect_desktop(&app2.dir, config, &models).map_err(desktop_error)?;
@@ -691,6 +700,7 @@ async fn connections(State(app): Shared) -> Result<Response> {
     })
     .await?;
     let mut v = serde_json::to_value(app.connections()).map_err(internal)?;
+    v["claudeLogin"] = json!(app.connections().claude_login());
     v["systemProxy"] = json!(system);
     v["connected"] = json!(connected);
     v["desktop"] = json!(desktop);
@@ -733,10 +743,7 @@ async fn use_connection(State(app): Shared, request: Request) -> Result<Response
     })?;
     if v.get("connect") != Some(&json!(false)) {
         let app = app.clone();
-        blocking(move || {
-            crate::lifecycle::connect_claude(&app.dir, &app.config, &app.settings().models).map_err(claude_error)
-        })
-        .await?;
+        blocking(move || connect_claude(&app)).await?;
     }
     app.connections_changed();
     connections(State(app)).await
@@ -781,9 +788,15 @@ async fn save_gateway(State(app): Shared, request: Request) -> Result<Response> 
     }
     let app2 = app.clone();
     let port = app.config.port;
-    let id =
-        blocking(move || app2.change_connections(|c| c.save_gateway(e, token, headers, port, app2.secrets.as_ref())))
-            .await?;
+    let id = blocking(move || {
+        let before = app2.connections().claude_login();
+        let id = app2.change_connections(|c| c.save_gateway(e, token, headers, port, app2.secrets.as_ref()))?;
+        if app2.connections().claude_login() != before && crate::claude::connected(&app2.dir, &app2.config) {
+            connect_claude(&app2)?;
+        }
+        Ok(id)
+    })
+    .await?;
     ok(json!({ "id": id, "unused": unused }))
 }
 async fn delete_gateway(State(app): Shared, Path(id): Path<String>) -> Result<Response> {
@@ -896,6 +909,13 @@ async fn test_gateway(app: &App, route: &routes::Route) -> Result<(String, Optio
             let v: Value = r.json().await.unwrap_or_default();
             let why = v.pointer("/error/message").and_then(Value::as_str).unwrap_or_default();
             let why: String = why.trim().chars().take(300).collect();
+            // Only Claude Code has the login, so without it a refusal is as far as this gets.
+            // One about our own headers still counts.
+            let ours = |name: &String| why.to_lowercase().contains(name.as_str());
+            if g.claude_login && !g.headers.iter().any(ours) {
+                let reached = "The gateway responds. Your Claude login is checked with the first message";
+                return Ok((reached.into(), None));
+            }
             let refused = format!("Gateway refused access (HTTP {status}). {}", routes::scrub(&why));
             return Err(err(502, "gateway_token", refused.trim_end()));
         }

@@ -21,6 +21,7 @@ const CLI_TOKEN: &str = "cli-access-token";
 const PROXY_PASSWORD: &str = "p@ss:word";
 const GATEWAY_TOKEN: &str = "gw-secret-token";
 const GATEWAY_HEADER: &str = "gw-secret-header";
+const CLAUDE_LOGIN: &str = "sk-ant-oat01-fake-login";
 
 /// What the fakes saw.
 #[derive(Clone, Default)]
@@ -152,6 +153,31 @@ async fn fake_gateway(State(seen): State<Seen>, h: HeaderMap, body: String) -> R
         .map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()))
         .collect();
     ([("content-type", "text/event-stream")], text).into_response()
+}
+
+/// A gateway that passes the user's claude.ai login on to Anthropic.
+async fn login_gateway(State(seen): State<Seen>, h: HeaderMap, body: String) -> Response {
+    let refuse = |why: &str| {
+        let v = json!({ "type": "error", "error": { "message": why } });
+        (StatusCode::UNAUTHORIZED, v.to_string()).into_response()
+    };
+    if h.get("x-proxy-token").is_none_or(|t| t != GATEWAY_HEADER) {
+        return refuse("Invalid X-Proxy-Token");
+    }
+    let Some(login) = h.get("authorization") else {
+        return refuse("Missing Authorization header");
+    };
+    assert_eq!(login, &format!("Bearer {CLAUDE_LOGIN}"));
+    assert!(!h.contains_key("x-api-key") && !h.contains_key("x-tg-hydra-key"));
+    let v: Value = serde_json::from_str(&body).unwrap();
+    seen.add(format!(
+        "login {} {}",
+        v["model"].as_str().unwrap(),
+        h["x-stainless-lang"].to_str().unwrap()
+    ));
+    let answer =
+        json!({ "content": [{ "type": "text", "text": "hi" }], "usage": { "input_tokens": 2, "output_tokens": 1 } });
+    ([("anthropic-ratelimit-unified-status", "allowed")], answer.to_string()).into_response()
 }
 
 /// 127.0.0.2 is this machine too, but not on the list that always skips a proxy. macOS has
@@ -550,6 +576,99 @@ async fn switching_routes_between_requests_and_no_secret_in_any_log() {
     ] {
         assert!(!stored.contains(secret), "{secret} was stored");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gateway_can_have_the_claude_login() {
+    let h = Hydra::new().await;
+    let gateway = Router::new()
+        .route("/v1/messages", post(login_gateway))
+        .route("/v1/models", get(login_gateway))
+        .with_state(h.seen.clone());
+    let url = format!("http://127.0.0.1:{}", listen("127.0.0.1", gateway).await);
+    h.ok(&["ensure"]);
+    h.set_key().await;
+    let use_mode = |mode: &'static str, id: Value| {
+        let h = &h;
+        async move {
+            h.api("PUT", "/api/connections", Some(json!({ "mode": mode, "id": id })))
+                .await
+        }
+    };
+    let env = || -> Value {
+        let text = std::fs::read_to_string(h.dir("claude/settings.json")).unwrap();
+        serde_json::from_str::<Value>(&text).unwrap()["env"].clone()
+    };
+    let save = |id: Value, token: &str| {
+        let env = json!({ "ANTHROPIC_BASE_URL": url, "ANTHROPIC_CUSTOM_HEADERS": format!("X-Proxy-Token: {token}") });
+        let h = &h;
+        async move {
+            let body = json!({ "entry": { "id": id, "name": "cc" }, "env": env.to_string() });
+            h.api("POST", "/api/connections/gateways", Some(body)).await["id"].clone()
+        }
+    };
+    let test = |id: Value| {
+        let h = &h;
+        async move {
+            let body = json!({ "kind": "gateway", "id": id });
+            h.api("POST", "/api/connections/test", Some(body)).await
+        }
+    };
+    // The header is checked without a login; the login itself comes with the first message.
+    let id = save(json!(""), "wrong").await;
+    let t = test(id.clone()).await;
+    assert!(
+        t["ok"] == false && t["message"].as_str().unwrap().contains("Invalid X-Proxy-Token"),
+        "{t}"
+    );
+    save(id.clone(), GATEWAY_HEADER).await;
+    assert_eq!(test(id.clone()).await["ok"], true);
+
+    use_mode("local", Value::Null).await;
+    assert_eq!(env()["ANTHROPIC_AUTH_TOKEN"], h.config.key.as_str());
+    use_mode("gateway", id.clone()).await;
+    assert!(
+        env().get("ANTHROPIC_AUTH_TOKEN").is_none(),
+        "it would replace the login"
+    );
+    let header = env()["ANTHROPIC_CUSTOM_HEADERS"].as_str().unwrap().to_owned();
+    let (name, value) = header.split_once(": ").unwrap();
+    // As Claude Code sends it with these settings.
+    let ask = |name: &'static str, value: String| {
+        h.http
+            .post(h.url("/v1/messages?beta=true"))
+            .bearer_auth(CLAUDE_LOGIN)
+            .header(name, value)
+            .header("x-stainless-lang", "js")
+            .json(&json!({ "model": "claude-opus-5-5", "messages": [{ "role": "user", "content": "hi" }] }))
+            .send()
+    };
+    assert_eq!(name, "x-tg-hydra-key");
+    assert_eq!(ask("x-tg-hydra-key", "wrong".into()).await.unwrap().status(), 401);
+    assert_eq!(h.seen.take(), Vec::<String>::new());
+    let r = ask("x-tg-hydra-key", value.to_owned()).await.unwrap();
+    assert_eq!(
+        (r.status().as_u16(), &r.headers()["anthropic-ratelimit-unified-status"]),
+        (200, &"allowed".parse().unwrap())
+    );
+    assert_eq!(h.seen.take(), ["login claude-opus-5-5 js"]);
+    assert_eq!(h.history().await[0]["route"], "cc");
+    // A session from before still sends our key: it stays here.
+    let (status, text) = h.ask("old session").await;
+    assert!(status == 401 && text.contains("new Claude Code session"), "{text}");
+    assert_eq!(h.seen.take(), Vec::<String>::new());
+    // Back on Kiro, the login of an open session goes nowhere.
+    use_mode("local", Value::Null).await;
+    assert!(env().get("ANTHROPIC_CUSTOM_HEADERS").is_none());
+    assert_eq!(ask("x-tg-hydra-key", value.to_owned()).await.unwrap().status(), 200);
+    assert_eq!(h.seen.take(), ["kiro hi"]);
+
+    let mut stored = std::fs::read_to_string(h.dir("hydra/server.log")).unwrap();
+    h.ok(&["stop"]);
+    for f in ["hydra.db", "hydra.db-wal"] {
+        stored += &String::from_utf8_lossy(&std::fs::read(h.dir("hydra").join(f)).unwrap_or_default());
+    }
+    assert!(!stored.contains(CLAUDE_LOGIN) && !stored.contains(GATEWAY_HEADER));
 }
 
 #[tokio::test(flavor = "multi_thread")]

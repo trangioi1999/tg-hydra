@@ -362,10 +362,11 @@ pub fn connect_desktop(dir: &Path, config: &Config, models: &[String]) -> io::Re
 }
 
 /// Points Claude Code at this server and adds the hooks that start it.
-pub fn connect_claude(dir: &Path, config: &Config, models: &[String]) -> io::Result<bool> {
+/// `login`: it keeps its claude.ai login, for a gateway that wants it.
+pub fn connect_claude(dir: &Path, config: &Config, models: &[String], login: bool) -> io::Result<bool> {
     let program = install(dir, &std::env::current_exe()?)?;
     let command = crate::claude::hook_command(&program);
-    crate::claude::connect(&crate::claude::settings_path()?, dir, config, models, &command)
+    crate::claude::connect(&crate::claude::settings_path()?, dir, config, models, login, &command)
 }
 
 #[cfg(test)]

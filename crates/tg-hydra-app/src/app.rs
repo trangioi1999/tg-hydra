@@ -260,9 +260,14 @@ impl Hydra {
                 Some(json!({ "mode": mode, "id": id, "connect": claude })),
                 move |app, r| match r {
                     Ok(v) => {
+                        let login = |c: &Value| c["claudeLogin"] == true;
+                        let before = app.connections.value.as_ref().is_some_and(|c| login(c));
+                        let changed = before != login(&v);
                         app.connections.value = Some(Arc::new(v));
                         let done = if mode == "off" {
                             "Disconnected. New Claude sessions use Anthropic."
+                        } else if changed {
+                            "Switched. Open a new Claude Code session to use it."
                         } else {
                             "Switched. Applies from the next request."
                         };

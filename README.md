@@ -10,7 +10,7 @@ Dùng Claude Code và Claude Desktop với tài khoản Kiro qua một server ch
 - **Bốn chế độ**, đổi giữa chừng không cần mở lại phiên:
   - **Local**: từ máy bạn thẳng tới Kiro.
   - **Proxy**: tới Kiro qua proxy http, https, socks5 hoặc socks5h.
-  - **Gateway**: chuyển cho một gateway tương thích Anthropic (tg-gateway, LiteLLM...). Dán khối `env` của Claude Code là xong, kể cả `ANTHROPIC_CUSTOM_HEADERS`. Gateway dùng đăng nhập claude.ai của Claude Code thì không đi qua đây được.
+  - **Gateway**: chuyển cho một gateway tương thích Anthropic (tg-gateway, LiteLLM...). Dán khối `env` của Claude Code là xong, kể cả `ANTHROPIC_CUSTOM_HEADERS`. Khối không có token thì Claude Code giữ đăng nhập claude.ai của bạn, và tg-hydra chuyển tiếp đăng nhập đó (không lưu); cần mở phiên mới, và không dùng được với Claude Desktop.
   - **Off**: Claude chạy như khi chưa cài. Áp dụng cho phiên mới.
 - **Log trực tiếp** cho cả ba chế độ: model, trạng thái, thời gian, token, credit, từng bước và câu trả lời đang chạy. Proxy hỏng thì báo lỗi, không lén đi thẳng.
 - **Overview**: số yêu cầu, credit và token theo ngày, tuần, tháng, lịch hoạt động, credit Kiro còn lại, và nút thử từng kết nối.

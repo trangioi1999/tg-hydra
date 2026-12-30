@@ -196,6 +196,7 @@ pub fn hint(code: &str) -> Option<&'static str> {
         "proxy_auth" => "Fix the proxy login in Connect, then test it.",
         "proxy_unreachable" | "proxy_refused" => "Check the proxy address and port in Connect.",
         "gateway_unreachable" => "Check the gateway URL in Connect.",
+        "claude_login" => "Open a new Claude Code session. Sign in with /login if asked.",
         "gateway_token" => "Fix the gateway token in Connect.",
         "client_disconnect" => "Claude Code canceled it, usually because you pressed Esc.",
         "interrupted" => "The server stopped during this request.",

@@ -31,6 +31,7 @@ struct Form {
     secret: Option<String>,
     has_secret: bool,
     api_key_header: bool,
+    claude_login: bool,
     /// None: keep the saved ones. An empty text removes them.
     headers: Option<String>,
     header_names: String,
@@ -56,6 +57,7 @@ impl Form {
             no_proxy: s("noProxy"),
             has_secret: e["hasPassword"] == true || e["hasToken"] == true,
             api_key_header: e["apiKeyHeader"] == true,
+            claude_login: e["claudeLogin"] == true,
             header_names: {
                 let names = e["headers"].as_array().into_iter().flatten();
                 names.filter_map(Value::as_str).collect::<Vec<_>>().join(", ")
@@ -73,7 +75,7 @@ impl Form {
         if self.gateway {
             let [default, opus, sonnet, haiku] = &self.map;
             let map = json!({ "default": default, "opus": opus, "sonnet": sonnet, "haiku": haiku });
-            let entry = json!({ "id": self.id, "name": self.name, "url": self.url, "apiKeyHeader": self.api_key_header,
+            let entry = json!({ "id": self.id, "name": self.name, "url": self.url, "apiKeyHeader": self.api_key_header, "claudeLogin": self.claude_login,
                 "proxy": self.proxy, "map": map, "models": self.models });
             return json!({ "entry": entry, "token": self.secret, "headers": self.headers });
         }
@@ -533,30 +535,40 @@ impl Hydra {
                 if !f.gateway {
                     field(ui, "Username", &mut f.username, "Optional", false);
                 }
+                if f.gateway {
+                    let label = "Use my Claude login";
+                    ui.horizontal(|ui| {
+                        switch(ui, &mut f.claude_login, label);
+                        ui.label(label);
+                    });
+                    if f.claude_login {
+                        muted(
+                            ui,
+                            "Claude Code's sign-in is passed on, never saved. Not for Claude Desktop.",
+                        );
+                    }
+                    ui.add_space(4.0);
+                }
+                let login = f.gateway && f.claude_login;
                 let mut secret = f.secret.clone().unwrap_or_default();
                 let hint = if f.has_secret {
                     "Saved. Type to replace"
                 } else {
                     "Stored in the system keychain"
                 };
-                if field(
-                    ui,
-                    if f.gateway { "Token" } else { "Password" },
-                    &mut secret,
-                    hint,
-                    true,
-                )
-                .changed()
-                {
+                let label = if f.gateway { "Token" } else { "Password" };
+                if !login && field(ui, label, &mut secret, hint, true).changed() {
                     f.secret = Some(secret).filter(|s| !s.is_empty());
                 }
                 if f.gateway {
-                    let label = "Send the token as x-api-key";
-                    ui.horizontal(|ui| {
-                        switch(ui, &mut f.api_key_header, label);
-                        ui.label(label);
-                    });
-                    ui.add_space(4.0);
+                    if !login {
+                        let label = "Send the token as x-api-key";
+                        ui.horizontal(|ui| {
+                            switch(ui, &mut f.api_key_header, label);
+                            ui.label(label);
+                        });
+                        ui.add_space(4.0);
+                    }
                     extra_headers(ui, &mut f);
                 } else {
                     field(
