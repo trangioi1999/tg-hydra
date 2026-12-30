@@ -9,12 +9,15 @@ use crate::widgets::{
 };
 use eframe::egui::{self, Align, ComboBox, DragValue, Frame, Layout, Margin, RichText, Stroke, ThemePreference, Ui};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 
 #[derive(Default)]
 pub struct SettingsPage {
     load: Load,
     pub kiro: Load,
     pub form: Option<super::accounts::Form>,
+    /// By account id, asked for while the Accounts page is shown.
+    pub credits: HashMap<String, super::accounts::Credits>,
     /// What the server has, and what is on screen.
     saved: Value,
     draft: Value,

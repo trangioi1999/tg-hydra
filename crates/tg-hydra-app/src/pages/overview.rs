@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Credits are also spent outside this app, so they are asked for again while it is open.
-const USAGE_EVERY: Duration = Duration::from_secs(60);
+pub const USAGE_EVERY: Duration = Duration::from_secs(60);
 /// Sooner after a request, but not after each one of a busy run.
 const USAGE_GAP: Duration = Duration::from_secs(15);
 /// Kiro needs a moment to count a request.
@@ -68,6 +68,9 @@ impl Overview {
     }
     pub fn refresh_usage(&mut self) {
         self.usage_asked = None;
+    }
+    pub fn usage_asked(&self) -> Option<Instant> {
+        self.usage_asked
     }
     /// A request ended, so there are fewer credits than shown.
     pub fn credits_spent(&mut self) {

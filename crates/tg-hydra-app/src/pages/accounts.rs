@@ -1,14 +1,80 @@
 //! Dedicated Kiro accounts page (Mission Control), first choice first.
-use crate::api::Api;
+use super::overview::USAGE_EVERY;
+use crate::api::{Api, Load};
 use crate::app::{Ask, Hydra};
-use crate::format::{short_clock, text};
+use crate::format::{num, number, short_clock, text};
 use crate::theme::{medium, palette, regular, semibold};
 use crate::widgets::{
-    Icon, Look, button, card, centered, dialog, icon_button, input, kiro_logo, muted, notice, pill, scroll, segments,
-    status, switch, title,
+    Icon, Look, button, card, centered, dialog, icon_button, input, kiro_logo, meter, muted, notice, pill, scroll,
+    segments, status, switch, title,
 };
 use eframe::egui::{self, Align, Layout, RichText, Ui};
 use serde_json::{Value, json};
+use std::time::Instant;
+
+/// The credits of one account.
+#[derive(Default)]
+pub struct Credits {
+    load: Load,
+    asked: Option<Instant>,
+}
+impl Credits {
+    /// `spent`: when the credits of the account in use were last asked for elsewhere in the
+    /// app, so that both places show the same number.
+    fn show(&mut self, ui: &mut Ui, api: &Api, id: &str, spent: Option<Instant>) {
+        let now = Instant::now();
+        let old = |at: Instant| now.duration_since(at) >= USAGE_EVERY || spent.is_some_and(|s| s > at);
+        if self.asked.is_none_or(old) {
+            self.load.refresh();
+            self.asked = Some(now);
+        }
+        ui.ctx().request_repaint_after(USAGE_EVERY);
+        let value = self.load.show(api, &format!("/api/usage?account={id}"));
+        if let Some(e) = &self.load.error {
+            let p = palette(ui);
+            let e = RichText::new(e).font(regular(12.0)).color(p.muted);
+            ui.add(egui::Label::new(e).truncate());
+            return;
+        }
+        let Some(value) = value else {
+            muted(ui, "Checking credits…");
+            return;
+        };
+        for c in value["credits"].as_array().into_iter().flatten() {
+            let (left, rest, share) = left(c);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.label(RichText::new(left).font(semibold(14.0)));
+                muted(ui, rest);
+            });
+            ui.scope(|ui| {
+                ui.set_max_width(ui.available_width().min(360.0));
+                meter(ui, share);
+            });
+        }
+    }
+}
+/// What is left, the words after it, and the share that is used.
+fn left(c: &Value) -> (String, String, f32) {
+    let (used, limit) = (num(c, "used"), num(c, "limit"));
+    let (kind, ends) = match text(c, "label") {
+        "Trial" => ("trial credits", "Expires"),
+        "Bonus" => ("bonus credits", "Expires"),
+        _ => ("credits", "Resets"),
+    };
+    let day = c["resetAt"]
+        .as_i64()
+        .and_then(chrono::DateTime::from_timestamp_millis)
+        .map(|t| format!(" · {ends} {}", t.with_timezone(&chrono::Local).format("%b %-d")));
+    let rest = format!("of {} {kind} left{}", number(limit, 0), day.unwrap_or_default());
+    let share = if limit > 0.0 { (used / limit) as f32 } else { 0.0 };
+    (number((limit - used).max(0.0), 1), rest, share)
+}
+/// Whether to ask for the credits by itself. Asking can renew a sign-in, which may sign its
+/// own program out, so one that is switched off is left alone.
+fn asks(a: &Value) -> bool {
+    a["problem"].is_null() && (a["off"] != true || a["kind"] == "apiKey")
+}
 
 #[derive(Default)]
 pub struct Form {
@@ -64,19 +130,21 @@ fn state(a: &Value) -> (State, String) {
 fn in_use(list: &[Value]) -> Option<usize> {
     list.iter().position(|a| state(a).0 == State::Ready)
 }
-fn kind(a: &Value) -> String {
-    match (text(a, "kind"), text(a, "keySource")) {
-        ("ide", _) => "Kiro IDE sign-in on this computer".into(),
-        ("cli", _) => "Kiro CLI sign-in on this computer".into(),
-        (_, "env") => format!("API key {} from KIRO_API_KEY", text(a, "keyHint")),
-        (_, "") => "API key".into(),
-        _ => format!("API key {} in the system keychain", text(a, "keyHint")),
+/// Where a sign-in comes from. Nothing about an API key is shown, not even its last letters.
+fn sign_in(a: &Value) -> Option<&'static str> {
+    match text(a, "kind") {
+        "ide" => Some("Kiro IDE sign-in on this computer"),
+        "cli" => Some("Kiro CLI sign-in on this computer"),
+        _ => None,
     }
 }
 
 impl Hydra {
     fn accounts_changed(&mut self) {
         self.settings.kiro.refresh();
+        for c in self.settings.credits.values_mut() {
+            c.asked = None;
+        }
         self.overview.refresh_usage();
     }
     fn change_accounts(&mut self, method: &'static str, path: &str, body: Option<Value>) {
@@ -109,6 +177,9 @@ impl Hydra {
         if let Some(e) = &self.settings.kiro.error {
             notice(ui, e, true);
         }
+        self.settings
+            .credits
+            .retain(|id, _| list.iter().any(|a| text(a, "id") == id));
         // A gateway answers with an account of its own.
         let gateway = self.connections.value.as_ref().is_some_and(|c| c["mode"] == "gateway");
         let used = in_use(&list).filter(|_| !gateway);
@@ -119,9 +190,9 @@ impl Hydra {
                         muted(ui, "No accounts yet. Add an API key or a Kiro IDE / CLI sign-in.");
                     });
                 }
-                for (i, a) in list.iter().enumerate() {
+                for i in 0..list.len() {
                     card(ui, |ui| {
-                        self.account_row(ui, &list, i, a, used == Some(i));
+                        self.account_row(ui, api, &list, i, used == Some(i));
                     });
                     ui.add_space(10.0);
                 }
@@ -131,8 +202,8 @@ impl Hydra {
         self.account_form(&ctx);
     }
 
-    fn account_row(&mut self, ui: &mut Ui, list: &[Value], place: usize, a: &Value, used: bool) {
-        let p = palette(ui);
+    fn account_row(&mut self, ui: &mut Ui, api: &Api, list: &[Value], place: usize, used: bool) {
+        let (p, a) = (palette(ui), &list[place]);
         let (id, name) = (text(a, "id").to_owned(), text(a, "name").to_owned());
         let (state, why) = state(a);
         let no_key = a["kind"] == "apiKey" && text(a, "keySource").is_empty();
@@ -149,7 +220,9 @@ impl Hydra {
                     }
                     ui.add(egui::Label::new(RichText::new(&name).font(semibold(14.0))).truncate());
                 });
-                ui.add(egui::Label::new(RichText::new(kind(a)).font(regular(12.0)).color(p.muted)).truncate());
+                if let Some(from) = sign_in(a) {
+                    ui.add(egui::Label::new(RichText::new(from).font(regular(12.0)).color(p.muted)).truncate());
+                }
                 let color = match state {
                     State::Off => p.faint,
                     State::Bad => p.bad,
@@ -160,6 +233,12 @@ impl Hydra {
                     status(ui, color, &why);
                 } else {
                     ui.label(RichText::new(why).font(regular(12.0)).color(color));
+                }
+                if asks(a) {
+                    ui.add_space(3.0);
+                    let spent = self.overview.usage_asked().filter(|_| used);
+                    let credits = self.settings.credits.entry(id.clone()).or_default();
+                    credits.show(ui, api, &id, spent);
                 }
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -324,6 +403,30 @@ mod tests {
         let (off, resting, ready) = (json!({ "off": true }), json!({ "restingUntil": 1 }), json!({}));
         assert_eq!(in_use(&[off.clone(), resting.clone(), ready.clone(), ready]), Some(2));
         assert_eq!(in_use(&[off, resting]), None);
+    }
+
+    #[test]
+    fn credits_show_what_is_left() {
+        let (n, rest, share) = left(&json!({ "label": "Credits", "used": 15.9, "limit": 1000 }));
+        assert_eq!((n.as_str(), rest.as_str()), ("984.1", "of 1,000 credits left"));
+        assert!((share - 0.0159).abs() < 1e-6);
+        // Kiro lets some plans go over.
+        assert_eq!(left(&json!({ "label": "Trial", "used": 60, "limit": 50 })).0, "0");
+    }
+
+    #[test]
+    fn a_sign_in_that_is_off_is_not_asked_for_credits() {
+        assert!(asks(&json!({ "kind": "ide", "problem": null })));
+        assert!(!asks(&json!({ "kind": "ide", "off": true })));
+        assert!(asks(&json!({ "kind": "apiKey", "off": true })));
+        assert!(!asks(&json!({ "kind": "apiKey", "problem": "No key" })));
+    }
+
+    #[test]
+    fn nothing_about_an_api_key_is_shown() {
+        let key = json!({ "kind": "apiKey", "keySource": "keychain", "keyHint": "…Ab6B" });
+        assert_eq!(sign_in(&key), None);
+        assert!(sign_in(&json!({ "kind": "ide" })).is_some());
     }
 
     #[test]
